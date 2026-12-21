@@ -1,0 +1,9 @@
+{
+  "name": "opencode-config",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@opencode/plugin": "2.5.1",
+    "zod": "4.1.8"
+  }
+}

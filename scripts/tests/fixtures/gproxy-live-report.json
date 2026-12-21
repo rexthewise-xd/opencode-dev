@@ -1,0 +1,180 @@
+{
+ "generated_at": "2026-12-19T03:56:45.588Z",
+ "provider": "gproxy",
+ "base_url_host": "100.88.198.7:8787",
+ "timeout_ms": 90000,
+ "retries": 2,
+ "prompt": "Reply with exactly the word OK and nothing else.",
+ "models": [
+  {
+   "model": "default",
+   "latency_ms": 4959,
+   "available": true,
+   "native": {
+    "prompt_total": 56,
+    "output_total": 25,
+    "cache_read": null,
+    "cache_write": null,
+    "visible_output": null,
+    "reasoning": 23
+   },
+   "accounting": {
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true
+   }
+  },
+  {
+   "model": "builder",
+   "latency_ms": 13422,
+   "available": true,
+   "native": {
+    "prompt_total": 6366,
+    "output_total": 3,
+    "cache_read": 6272,
+    "cache_write": null,
+    "visible_output": null,
+    "reasoning": 0
+   },
+   "accounting": {
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true
+   }
+  },
+  {
+   "model": "coder",
+   "latency_ms": 2271,
+   "available": true,
+   "native": {
+    "prompt_total": 6354,
+    "output_total": 3,
+    "cache_read": 0,
+    "cache_write": null,
+    "visible_output": null,
+    "reasoning": 0
+   },
+   "accounting": {
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true
+   }
+  },
+  {
+   "model": "explorer",
+   "latency_ms": 2039,
+   "available": true,
+   "native": {
+    "prompt_total": 6345,
+    "output_total": 3,
+    "cache_read": 6272,
+    "cache_write": null,
+    "visible_output": null,
+    "reasoning": 0
+   },
+   "accounting": {
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true
+   }
+  },
+  {
+   "model": "orchestrator",
+   "latency_ms": 4147,
+   "available": true,
+   "native": {
+    "prompt_total": 6366,
+    "output_total": 3,
+    "cache_read": 6272,
+    "cache_write": null,
+    "visible_output": null,
+    "reasoning": 0
+   },
+   "accounting": {
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true
+   }
+  },
+  {
+   "model": "producer",
+   "latency_ms": 7360,
+   "available": true,
+   "native": {
+    "prompt_total": 6348,
+    "output_total": 3,
+    "cache_read": 6272,
+    "cache_write": null,
+    "visible_output": null,
+    "reasoning": 0
+   },
+   "accounting": {
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true
+   }
+  },
+  {
+   "model": "reviewer",
+   "latency_ms": 3282,
+   "available": true,
+   "native": {
+    "prompt_total": 6366,
+    "output_total": 19,
+    "cache_read": 6272,
+    "cache_write": null,
+    "visible_output": null,
+    "reasoning": 16
+   },
+   "accounting": {
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true
+   }
+  },
+  {
+   "model": "root",
+   "latency_ms": 8035,
+   "available": true,
+   "native": {
+    "prompt_total": 6354,
+    "output_total": 3,
+    "cache_read": 6272,
+    "cache_write": null,
+    "visible_output": null,
+    "reasoning": 0
+   },
+   "accounting": {
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true
+   }
+  },
+  {
+   "model": "verifier",
+   "latency_ms": 2597,
+   "available": true,
+   "native": {
+    "prompt_total": 6388,
+    "output_total": 3,
+    "cache_read": 6272,
+    "cache_write": null,
+    "visible_output": null,
+    "reasoning": 0
+   },
+   "accounting": {
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true
+   }
+  },
+  {
+   "model": "gproxy-primary",
+   "latency_ms": 3758,
+   "available": true,
+   "native": {
+    "prompt_total": 56,
+    "output_total": 25,
+    "cache_read": null,
+    "cache_write": null,
+    "visible_output": null,
+    "reasoning": 23
+   },
+   "accounting": {
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true
+   }
+  }
+ ]
+}

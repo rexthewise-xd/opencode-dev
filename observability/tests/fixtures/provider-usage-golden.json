@@ -1,0 +1,46 @@
+[
+  {
+    "name": "openai-style cache-included prompt",
+    "provider": "openai-compatible",
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true,
+    "native": { "prompt_total": 10000, "output_total": 1200, "cache_read": 4000, "cache_write": 1000, "visible_output": 1000, "reasoning": 200 },
+    "expected": {
+      "status": "reconciled",
+      "buckets": { "uncached_input": 5000, "cache_read": 4000, "cache_write": 1000, "visible_output": 1000, "reasoning": 200 }
+    }
+  },
+  {
+    "name": "anthropic-style cache-outside-prompt",
+    "provider": "anthropic-compatible",
+    "cacheIncludedInPrompt": false,
+    "reasoningIncludedInOutput": true,
+    "native": { "prompt_total": 6000, "output_total": 800, "cache_read": 3000, "cache_write": 500, "visible_output": null, "reasoning": 100 },
+    "expected": {
+      "status": "reconciled",
+      "buckets": { "uncached_input": 6000, "cache_read": 3000, "cache_write": 500, "visible_output": 700, "reasoning": 100 }
+    }
+  },
+  {
+    "name": "provider omits cache buckets",
+    "provider": "openai-compatible",
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true,
+    "native": { "prompt_total": 2500, "output_total": 300, "cache_read": null, "cache_write": null, "visible_output": null, "reasoning": null },
+    "expected": {
+      "status": "reconciled",
+      "buckets": { "uncached_input": 2500, "cache_read": null, "cache_write": null, "visible_output": 300, "reasoning": null }
+    }
+  },
+  {
+    "name": "cache exceeds prompt is unknown, not negative",
+    "provider": "openai-compatible",
+    "cacheIncludedInPrompt": true,
+    "reasoningIncludedInOutput": true,
+    "native": { "prompt_total": 100, "output_total": 10, "cache_read": 90, "cache_write": 40, "visible_output": 10, "reasoning": 0 },
+    "expected": {
+      "status": "unknown",
+      "buckets": { "uncached_input": null, "cache_read": 90, "cache_write": 40, "visible_output": 10, "reasoning": 0 }
+    }
+  }
+]

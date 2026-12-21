@@ -1,0 +1,26 @@
+[Unit]
+Description=OpenCode Dev Usage Intelligence Dashboard
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.config/opencode-dev
+ExecStart=/usr/bin/bun run %h/.config/opencode-dev/observability/dashboard/server.ts
+Restart=on-failure
+RestartSec=5
+UMask=0077
+Environment=XDG_STATE_HOME=%h/.local/state/opencode-dev
+Environment=OPENCODE_OBSERVABILITY_PORT=49376
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=%h/.local/state/opencode-dev/observability
+
+[Install]
+WantedBy=default.target

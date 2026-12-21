@@ -1,33 +1,34 @@
-# This checkout is the usage-intelligence subsystem, not a backup of the live
-# OpenCode configuration. Track only the implementation and its documentation.
+# Curated source repository boundary: track implementation, profiles,
+# rules, tests, observability, CI, and documentation while excluding all local
+# secrets, live host configurations, databases, backups, and runtime state.
 /*
 !/.gitignore
-!/observability/
+!/.github/
+!/README.md
+!/AGENTS.md
+!/LICENSE
+!/CHANGELOG.md
+!/CONTRIBUTING.md
+!/package.json
+!/bun.lock
+!/agents/
+/agents/*
+!/agents/*.md
+!/ast-grep-rules/
 !/docs/
-!/plugins/
 !/lib/
+!/observability/
+!/plugins/
+/plugins/*
+!/plugins/*.ts
 !/scripts/
 
-# Keep the existing harness integration files needed by this subsystem.
-/plugins/*
-!/plugins/harness-telemetry.ts
-/lib/*
-!/lib/telemetry-core.ts
-!/lib/worktree-manager.ts
-!/lib/operational-visibility.ts
-/scripts/*
-!/scripts/tests/
-!/scripts/ops-inspect.ts
-/scripts/tests/*
-!/scripts/tests/telemetry.test.ts
-!/scripts/tests/worktree-manager.test.ts
-!/scripts/tests/operational-visibility.test.ts
-
-# Explicitly exclude sensitive/runtime configuration, databases, and prior backups.
+# Explicitly exclude sensitive/runtime configuration, databases, and backups.
 .secrets/
 provider-keys/
 *.env
 *.env.*
+*.bak
 *.db
 *.sqlite
 *.sqlite3
@@ -37,12 +38,18 @@ provider-keys/
 *.sqlite-shm
 /opencode.json
 /opencode.json.*
+/providers.json
 /service.json
 /cli.json
 /backups/
 /node_modules/
-/package.json
 /package-lock.json
-/bun.lock
 /opencode-fallback.log*
-.jeikcode/codegraph/
+/local-plugins/
+/.opencode/
+/.jeikcode/
+/.cbmignore
+/commands/
+/skills/
+/templates/
+/themes/

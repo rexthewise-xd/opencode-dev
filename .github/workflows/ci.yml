@@ -1,0 +1,28 @@
+name: OpenCode Orchestration CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - name: Install dependencies (frozen)
+        run: bun install --frozen-lockfile
+      - name: Run harness unit & conformance test suite
+        run: bun test scripts/tests
+      - name: Run observability & telemetry test suite
+        run: bun test observability/tests
+      - name: Bundle v2 plugins
+        run: bun build plugins/*.ts --outdir node_modules/.cache/ci-build
+      - name: Audit repository for secrets & runtime artifacts
+        run: bun scripts/repo-audit.ts --respect-gitignore
+      - name: Check diff hygiene
+        run: git diff --check

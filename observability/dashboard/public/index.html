@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>OpenCode Dev Usage Intelligence</title>
+    <link rel="stylesheet" href="/assets/dashboard.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">OD</div>
+        <div><strong>OpenCode Dev</strong><span>Usage intelligence</span></div>
+      </div>
+      <div class="health"><span id="health-dot"></span><span id="health-label">Checking local store</span></div>
+    </header>
+    <nav class="navigation" aria-label="Dashboard sections">
+      <button data-page="overview" class="active">Overview</button>
+      <button data-page="consumption">Consumption</button>
+      <button data-page="agents">Agents</button>
+      <button data-page="providers">Providers</button>
+      <button data-page="models">Models</button>
+      <button data-page="sessions">Sessions</button>
+      <button data-page="economics">Pricing &amp; quotas</button>
+      <button data-page="planning">Forecast &amp; benchmarks</button>
+    </nav>
+    <main>
+      <section class="filter-panel" aria-label="Report filters">
+        <label>Range
+          <select id="range">
+            <option value="24h">24 hours</option>
+            <option value="7d" selected>7 days</option>
+            <option value="30d">30 days</option>
+            <option value="90d">90 days</option>
+            <option value="12m">12 months</option>
+            <option value="all">All history</option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+        <label>From <input id="from" type="date"></label>
+        <label>Until <input id="until" type="date"></label>
+        <label>Agent <select id="agent-filter"><option value="">All agents</option></select></label>
+        <label>Provider <select id="provider-filter"><option value="">All providers</option></select></label>
+        <label>Model <select id="model-filter"><option value="">All models</option></select></label>
+        <label class="compare"><input id="compare" type="checkbox"> Compare period</label>
+        <button id="apply-filters" class="primary">Apply</button>
+      </section>
+      <div class="toolbar">
+        <div><p class="eyebrow">LOCAL OBSERVABILITY</p><h1 id="page-title">Usage overview</h1></div>
+        <div class="exports"><a id="csv-export" href="/api/export?format=csv">Export CSV</a><a id="json-export" href="/api/export?format=json">Export JSON</a></div>
+      </div>
+      <div id="notice" class="notice" role="status" hidden></div>
+      <div id="content" aria-live="polite"></div>
+      <footer>OpenCode remains the source of truth for agent definitions. Cost is shown only with its source, currency, and pricing coverage.</footer>
+    </main>
+    <script type="module" src="/assets/dashboard.js"></script>
+  </body>
+</html>

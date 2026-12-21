@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "providers": [
+    {
+      "provider_id": "gproxy",
+      "base_url": "http://100.88.198.7:8787/v1",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "models": [
+        {
+          "model_id": "default",
+          "model_name": "Default (gproxy-backed, free tier)",
+          "variant": "coding",
+          "limits": { "context_tokens": 128000, "output_tokens": 8192 },
+          "capabilities": { "tool_call": true },
+          "max_retries": 3,
+          "cache_ttl": "unknown",
+          "governance": { "training": "deny", "zero_data_retention": "allow", "data_region": null },
+          "pricing": { "currency": "USD", "input_usd_per_million": 0, "output_usd_per_million": 0, "cache_read_usd_per_million": 0, "cache_write_usd_per_million": null, "reasoning_usd_per_million": null, "fixed_request_fee_usd": 0, "source": "synthetic: upstream is free; zero is a configured fake price, not a measured rate" },
+          "provenance": "user_pinned",
+          "verified_at": null
+        },
+        {
+          "model_id": "coder",
+          "model_name": "Coder (gproxy-backed, free tier)",
+          "variant": "coding",
+          "capabilities": { "tool_call": true },
+          "max_retries": 3,
+          "cache_ttl": "unknown",
+          "governance": { "training": "deny", "zero_data_retention": "allow", "data_region": null },
+          "pricing": { "currency": "USD", "input_usd_per_million": 0, "output_usd_per_million": 0, "cache_read_usd_per_million": 0, "cache_write_usd_per_million": null, "reasoning_usd_per_million": null, "fixed_request_fee_usd": 0, "source": "synthetic: upstream is free; zero is a configured fake price, not a measured rate" },
+          "provenance": "user_pinned",
+          "verified_at": null
+        },
+        {
+          "model_id": "verifier",
+          "model_name": "Verifier (gproxy-backed, free tier)",
+          "variant": "coding",
+          "capabilities": { "tool_call": true },
+          "max_retries": 3,
+          "cache_ttl": "unknown",
+          "governance": { "training": "deny", "zero_data_retention": "allow", "data_region": null },
+          "pricing": { "currency": "USD", "input_usd_per_million": 0, "output_usd_per_million": 0, "cache_read_usd_per_million": 0, "cache_write_usd_per_million": null, "reasoning_usd_per_million": null, "fixed_request_fee_usd": 0, "source": "synthetic: upstream is free; zero is a configured fake price, not a measured rate" },
+          "provenance": "user_pinned",
+          "verified_at": null
+        }
+      ]
+    }
+  ]
+}

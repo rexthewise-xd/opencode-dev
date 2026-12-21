@@ -1,0 +1,25 @@
+[Unit]
+Description=OpenCode Dev Usage Intelligence Collector
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.config/opencode-dev
+ExecStart=/usr/bin/bun run %h/.config/opencode-dev/observability/collector/run.ts
+Restart=on-failure
+RestartSec=5
+UMask=0077
+Environment=XDG_STATE_HOME=%h/.local/state/opencode-dev
+Environment=OPENCODE_OBSERVABILITY_POLL_MS=2000
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=%h/.local/state/opencode-dev/observability
+
+[Install]
+WantedBy=default.target
