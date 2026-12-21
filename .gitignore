@@ -1,0 +1,48 @@
+# This checkout is the usage-intelligence subsystem, not a backup of the live
+# OpenCode configuration. Track only the implementation and its documentation.
+/*
+!/.gitignore
+!/observability/
+!/docs/
+!/plugins/
+!/lib/
+!/scripts/
+
+# Keep the existing harness integration files needed by this subsystem.
+/plugins/*
+!/plugins/harness-telemetry.ts
+/lib/*
+!/lib/telemetry-core.ts
+!/lib/worktree-manager.ts
+!/lib/operational-visibility.ts
+/scripts/*
+!/scripts/tests/
+!/scripts/ops-inspect.ts
+/scripts/tests/*
+!/scripts/tests/telemetry.test.ts
+!/scripts/tests/worktree-manager.test.ts
+!/scripts/tests/operational-visibility.test.ts
+
+# Explicitly exclude sensitive/runtime configuration, databases, and prior backups.
+.secrets/
+provider-keys/
+*.env
+*.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+/opencode.json
+/opencode.json.*
+/service.json
+/cli.json
+/backups/
+/node_modules/
+/package.json
+/package-lock.json
+/bun.lock
+/opencode-fallback.log*
+.jeikcode/codegraph/
