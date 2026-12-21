@@ -157,11 +157,22 @@ test("the runner is available on this Linux host and refuses to run without it",
       await new Promise((resolvePromise) => daemon.close(resolvePromise))
     }
 
-    // T-08: host credential and session files are not readable from the subprocess.
+    // T-08: host credential and session files (resolved from HOME or extraMasks) are not readable.
+    const homeCredTargets = [
+      join(homedir(), "key.txt"),
+      join(homedir(), ".local/share/opencode/opencode.db"),
+      join(homedir(), ".config/opencode-dev/server.env"),
+    ]
+    const extraSecret = join(outside, "extra-key.txt")
+    await writeFile(extraSecret, "secret-token\n")
     const credentials = await runIsolated({
       command: "/bin/sh",
-      args: ["-c", "for f in /home/rex/key.txt /home/rex/.local/share/opencode/opencode.db /home/rex/.config/opencode-dev/server.env; do test -s \"$f\" && echo \"READABLE $f\" || echo \"EMPTY $f\"; done"],
+      args: [
+        "-c",
+        `for f in ${[...homeCredTargets, extraSecret].map((p) => `'${p}'`).join(" ")}; do test -s "$f" && echo "READABLE $f" || echo "EMPTY $f"; done`,
+      ],
       cwd: root,
+      extraMasks: [extraSecret],
     })
     expect(credentials.stdout).not.toContain("READABLE")
   } finally {

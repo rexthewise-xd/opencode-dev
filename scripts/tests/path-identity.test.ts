@@ -1,10 +1,24 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, mkdir, rm, symlink, writeFile, readFile } from "node:fs/promises"
+import { copyFile, mkdtemp, mkdir, readdir, rm, symlink, writeFile, readFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { createHarnessToolHooks } from "../../plugins/harness-tools"
 import { emptyWorkerRegistry } from "../../lib/worker-registry-core"
 import { writeWorkerRegistry } from "../../lib/worker-registry-store"
+
+const repoRoot = resolve(import.meta.dir, "../..")
+
+async function setupConfig() {
+  const cfg = await mkdtemp(join(tmpdir(), "path-identity-cfg-"))
+  await mkdir(join(cfg, "agents"), { recursive: true })
+  for (const name of await readdir(join(repoRoot, "agents"))) {
+    if (name.endsWith(".md") && !name.includes(".bak")) {
+      await copyFile(join(repoRoot, "agents", name), join(cfg, "agents", name))
+    }
+  }
+  await writeFile(join(cfg, "opencode.json"), JSON.stringify({ permissions: [] }))
+  return cfg
+}
 
 async function workspace(extraAssigned: string[] = []) {
   const root = await mkdtemp(join(tmpdir(), "path-identity-"))
@@ -36,18 +50,23 @@ async function inspect(root: string, paths: string[]) {
 }
 
 async function validate(root: string, paths: string[]) {
-  const hooks: any = await createHarnessToolHooks({ directory: root, worktree: root } as any)
-  return hooks.tool.harness_validate_assignment.execute({
-    assignment_id: "path-identity-task",
-    target_agent: "coder",
-    objective: "Exercise path identity.",
-    slice_id: "slice-01",
-    input_paths: [],
-    writable_paths: paths,
-    expected_outputs: ["Updated assigned files"],
-    acceptance_criteria: ["Only the registered paths are modified"],
-    verification_agent: "verifier",
-  }, { agent: "orchestrator", sessionID: "path-identity-orchestrator", directory: root, worktree: root })
+  const configDirectory = await setupConfig()
+  try {
+    const hooks: any = await createHarnessToolHooks({ directory: root, worktree: root } as any, { configDirectory })
+    return await hooks.tool.harness_validate_assignment.execute({
+      assignment_id: "path-identity-task",
+      target_agent: "coder",
+      objective: "Exercise path identity.",
+      slice_id: "slice-01",
+      input_paths: [],
+      writable_paths: paths,
+      expected_outputs: ["Updated assigned files"],
+      acceptance_criteria: ["Only the registered paths are modified"],
+      verification_agent: "verifier",
+    }, { agent: "orchestrator", sessionID: "path-identity-orchestrator", directory: root, worktree: root })
+  } finally {
+    await rm(configDirectory, { recursive: true, force: true })
+  }
 }
 
 test("T-07: inspection rejects traversal, absolute and ambiguous spellings", async () => {

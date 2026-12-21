@@ -631,7 +631,7 @@ test("harness_dispatch_assignment creates a child session and uses the configure
       directory: env.root,
       worktree: env.root,
       client,
-    } as any)
+    } as any, { configDirectory: env.configDirectory })
     const result = JSON.parse(await plugin.tool.harness_dispatch_assignment.execute({
       assignment_id: "task-dispatch-tool",
     }, env.context))
