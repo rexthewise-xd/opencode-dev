@@ -115,7 +115,7 @@ export async function writeWorktreeRegistry(repoRoot: string, registry: Worktree
   })
 }
 
-async function runGitInRepo(
+export async function runGitInRepo(
   repoRoot: string,
   args: string[],
   cwd: string = repoRoot,
@@ -173,7 +173,11 @@ export async function createAssignmentWorktree(input: {
       return existing
     }
 
-    await mkdir(join(repoReal, ".opencode", "worktrees"), { recursive: true })
+    const headCheck = await runGitInRepo(repoReal, ["rev-parse", "--verify", input.baseRef ?? "HEAD"])
+    if (headCheck.code !== 0) {
+      throw new Error("cannot create worktree: repository has no valid ref '" + (input.baseRef ?? "HEAD") + "'")
+    }
+
     await mkdir(targetDir, { recursive: true })
 
     // Persist intent before mutating .git (Phase 9B crash recovery).
@@ -194,11 +198,17 @@ export async function createAssignmentWorktree(input: {
     const without = registry.worktrees.filter((w) => w.assignment_id !== input.assignmentId)
     await writeWorktreeRegistry(repoReal, { ...registry, worktrees: [...without, pending] })
 
-    const addRes = await runGitInRepo(repoReal, [
-      "worktree", "add", "-b", branch, worktreePath, input.baseRef ?? "HEAD",
-    ])
-    if (addRes.code !== 0) {
-      pending.last_error = addRes.stderr.trim() || "git worktree add failed"
+    try {
+      const addRes = await runGitInRepo(repoReal, [
+        "worktree", "add", "-b", branch, worktreePath, input.baseRef ?? "HEAD",
+      ])
+      if (addRes.code !== 0) {
+        throw new Error(addRes.stderr.trim() || "git worktree add failed")
+      }
+    } catch (err: any) {
+      // Cleanup partial artifacts on failure
+      if (existsSync(worktreePath)) await runGitInRepo(repoReal, ["worktree", "remove", "--force", worktreePath]).catch(() => {})
+      pending.last_error = err.message
       pending.updated_at = new Date().toISOString()
       await writeWorktreeRegistry(repoReal, { ...registry, worktrees: [...without, pending] })
       throw new Error("git worktree add failed for " + input.assignmentId + ": " + pending.last_error)

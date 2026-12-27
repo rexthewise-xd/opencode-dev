@@ -109,11 +109,17 @@ export function buildIsolationArgv(request: IsolationRequest, runnerPath: string
   const cwd = request.cwd
   const argv = [
     runnerPath,
-    "--ro-bind", "/", "/",
+    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/lib", "/lib",
+    "--ro-bind", "/lib64", "/lib64",
+    "--ro-bind", "/bin", "/bin",
+    "--ro-bind", "/sbin", "/sbin",
+    "--ro-bind", "/etc", "/etc",
     "--dev", "/dev",
     "--proc", "/proc",
     "--tmpfs", "/tmp",
     "--tmpfs", "/run",
+    "--setenv", "PATH", "/usr/bin:/bin:/usr/sbin:/sbin",
     "--bind", cwd, cwd,
     "--chdir", cwd,
     "--unshare-pid",
@@ -123,6 +129,8 @@ export function buildIsolationArgv(request: IsolationRequest, runnerPath: string
     "--die-with-parent",
     "--new-session",
   ]
+  // Add PATH to sanitized env just in case.
+  const env = { ...sanitizedEnv(request.env ?? process.env), PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }
   if (!request.allowNetwork) argv.push("--unshare-net")
   // Mask host service credentials after the workspace bind so the mask wins
   // even when the workspace contains the secret file. An empty regular file is
@@ -159,6 +167,7 @@ export function runIsolated(request: IsolationRequest): Promise<IsolationResult>
   const emptyMaskPath = join(maskDir, "empty")
   writeFileSync(emptyMaskPath, "", { mode: 0o600 })
   const argv = buildIsolationArgv(request, availability.path, emptyMaskPath)
+  const env = { ...sanitizedEnv(request.env ?? process.env), PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }
   return new Promise((resolvePromise) => {
     let settled = false
     const finish = (result: Omit<IsolationResult, "isolated" | "runner">) => {
@@ -171,7 +180,7 @@ export function runIsolated(request: IsolationRequest): Promise<IsolationResult>
     try {
       child = spawn(argv[0], argv.slice(1), {
         cwd: request.cwd,
-        env: sanitizedEnv(request.env ?? process.env),
+        env,
         windowsHide: true,
         ...(request.signal ? { signal: request.signal } : {}),
       })
