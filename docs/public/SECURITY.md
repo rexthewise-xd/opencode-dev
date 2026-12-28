@@ -1,6 +1,6 @@
 # Security, Permissions & Limitations
 
-- **Fail-closed guard canary (`T-06`)**: `harness-tools` setup verifies runtime version `2.5.1`, required host APIs, and readable declared permissions; any failure registers zero tools and dispatches zero sessions.
+- **Fail-closed guard canary (`T-06`)**: `harness-tools` setup verifies runtime version is on the supported `2.x` line (`>= 2.5.1`, currently verified on `2.6.7`), required host APIs, and readable declared permissions; any failure registers zero tools and dispatches zero sessions.
 - **No autonomous root exemption**: `rust-gate` enforces slice/claim/path rules on `root` unless explicit `OPENCODE_DEV_ADMIN=1` is set by the human operator.
 - **Hard-denied metadata**: `.git/**`, `service.json`, `server.env`, `provider-keys/**`, `.secrets/**`, plugin loaders, and `backups/**` are denied across all agents.
 - **Profile exposure**: constrained worker profiles deny `subagent`, `session.move`, and `execute` (Code Mode); `orchestrator` delegates only to worker roles, never `root`.

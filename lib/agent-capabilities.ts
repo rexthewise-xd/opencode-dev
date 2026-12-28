@@ -18,6 +18,32 @@ export interface AgentCapability {
   deniedPathClasses: readonly ("cargo_manifests" | "secrets" | "harness_metadata" | "test_files" | "project_docs")[]
 }
 
+/** Composable capability flags independent of OpenCode profile names (Phase 2). */
+export type ComposableCapability =
+  | "read_workspace"
+  | "inspect_file_info"
+  | "inspect_repository"
+  | "edit_assigned_files"
+  | "edit_test_and_scaffolding"
+  | "delegate_work_packages"
+  | "verify_work_packages"
+
+export interface RoleInstance {
+  schema_version: 1
+  role_instance_id: string
+  assignment_id: string
+  profile_name: string
+  capabilities: readonly ComposableCapability[]
+  writable_paths: readonly string[]
+  lease_epoch: number
+}
+
+export interface CompiledPermissionRule {
+  action: string
+  resource: string
+  effect: "allow" | "deny" | "ask"
+}
+
 const READ_ONLY_INSPECTION: readonly InspectionOperation[] = ["file_info"]
 const REPOSITORY_INSPECTION: readonly InspectionOperation[] = ["file_info", "git_status", "diff_stat"]
 
@@ -176,4 +202,108 @@ export function describeAgentCapability(agent: string): Record<string, unknown> 
     writable: capability.sliceScopes.length > 0,
     denied_path_classes: capability.deniedPathClasses,
   }
+}
+
+export function capabilitiesForAgent(agent: string): readonly ComposableCapability[] {
+  const capability = getAgentCapability(agent)
+  if (!capability) return []
+  const caps: ComposableCapability[] = ["read_workspace"]
+  if (capability.inspectionOperations.includes("file_info")) caps.push("inspect_file_info")
+  if (capability.inspectionOperations.includes("git_status")) caps.push("inspect_repository")
+  if (capability.sliceScopes.includes("assigned_files")) caps.push("edit_assigned_files")
+  if (capability.sliceScopes.some((s) => s === "builder_files" || s === "test_files" || s === "scaffolding_files")) {
+    caps.push("edit_test_and_scaffolding")
+  }
+  if (capability.mayDelegate) caps.push("delegate_work_packages")
+  if (capability.canVerify) caps.push("verify_work_packages")
+  return caps
+}
+
+export function createRoleInstance(input: {
+  role_instance_id: string
+  assignment_id: string
+  profile_name: string
+  capabilities?: readonly ComposableCapability[]
+  writable_paths: readonly string[]
+  lease_epoch: number
+}): RoleInstance {
+  const profile = String(input.profile_name ?? "").trim().toLowerCase()
+  const registered = getAgentCapability(profile)
+  if (!registered) {
+    throw new Error("BLOCKED: profile '" + profile + "' is not registered in AGENT_CAPABILITIES")
+  }
+  if (!Number.isInteger(input.lease_epoch) || input.lease_epoch < 1) {
+    throw new Error("BLOCKED: role instance requires a positive integer lease_epoch")
+  }
+  const profileCaps = new Set(capabilitiesForAgent(profile))
+  const requested = input.capabilities ?? [...profileCaps]
+  for (const cap of requested) {
+    if (!profileCaps.has(cap)) {
+      throw new Error("BLOCKED: capability '" + cap + "' is incompatible with profile '" + profile + "'")
+    }
+  }
+  const mayWrite = requested.includes("edit_assigned_files") || requested.includes("edit_test_and_scaffolding")
+  if (!mayWrite && input.writable_paths.length > 0) {
+    throw new Error("BLOCKED: read-only role instance cannot receive writable_paths")
+  }
+  for (const p of input.writable_paths) {
+    const denial = pathDenialForAgent(profile, p)
+    if (denial) throw new Error("BLOCKED: path '" + p + "' denied for profile '" + profile + "': " + denial)
+  }
+  return {
+    schema_version: 1,
+    role_instance_id: input.role_instance_id,
+    assignment_id: input.assignment_id,
+    profile_name: profile,
+    capabilities: [...new Set(requested)],
+    writable_paths: [...input.writable_paths],
+    lease_epoch: input.lease_epoch,
+  }
+}
+
+/**
+ * Compile narrow defense-in-depth OpenCode session permissions (last-match wins
+ * per Gate 0 T-03). Starts with catch-all deny, denies subagent/execute/
+ * session.move, and allows only exact assigned writable_paths plus harness tools.
+ */
+export function compileRoleSessionPermissions(role: RoleInstance): CompiledPermissionRule[] {
+  const rules: CompiledPermissionRule[] = [
+    { action: "*", resource: "*", effect: "deny" },
+    { action: "subagent", resource: "*", effect: "deny" },
+    { action: "execute", resource: "*", effect: "deny" },
+    { action: "session.move", resource: "*", effect: "deny" },
+    { action: "read", resource: "*", effect: "allow" },
+    { action: "harness_context", resource: "*", effect: "allow" },
+    { action: "harness_inspect", resource: "*", effect: "allow" },
+  ]
+  const mayWrite = role.capabilities.includes("edit_assigned_files") || role.capabilities.includes("edit_test_and_scaffolding")
+  if (mayWrite) {
+    rules.push({ action: "harness_claim", resource: "*", effect: "allow" })
+    rules.push({ action: "harness_submit_result", resource: "*", effect: "allow" })
+    for (const p of role.writable_paths) {
+      rules.push({ action: "edit", resource: p, effect: "allow" })
+      rules.push({ action: "write", resource: p, effect: "allow" })
+    }
+  }
+  if (role.capabilities.includes("verify_work_packages")) {
+    rules.push({ action: "harness_record_verification", resource: "*", effect: "allow" })
+  }
+  return rules
+}
+
+/**
+ * Derive eligible registered profiles that satisfy all required composable
+ * capabilities, ordered by least privilege (fewest extra capabilities first).
+ */
+export function selectProfilesForCapabilities(
+  required: readonly ComposableCapability[],
+  options: { excludeCoordinators?: boolean } = {},
+): string[] {
+  const needed = [...new Set(required)]
+  return Object.entries(AGENT_CAPABILITIES)
+    .filter(([, cap]) => !(options.excludeCoordinators && cap.mayDelegate))
+    .map(([name]) => ({ name, caps: capabilitiesForAgent(name) }))
+    .filter(({ caps }) => needed.every((req) => caps.includes(req)))
+    .sort((a, b) => a.caps.length - b.caps.length || a.name.localeCompare(b.name))
+    .map(({ name }) => name)
 }

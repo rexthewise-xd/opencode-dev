@@ -1,20 +1,24 @@
 import { Plugin } from "@opencode/plugin"
 import { z } from "zod"
+import { existsSync } from "node:fs"
 import { readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { homedir } from "node:os"
-import { AGENT_CAPABILITIES, describeAgentCapability, getAgentCapability } from "../lib/agent-capabilities"
+import { AGENT_CAPABILITIES, compileRoleSessionPermissions, createRoleInstance, describeAgentCapability, getAgentCapability } from "../lib/agent-capabilities"
 import { parseSliceAuthorization } from "../lib/slice-policy"
-import { abandonWorkPackage, assignmentHoldsFiles, beginWorkPackageDispatch, claimWorkerFiles, commitWorkPackageDispatch, dispatchWorkPackage, failWorkPackageDispatch, markWorkPackageDispatchAmbiguous, recordWorkPackageVerification, registerWorkPackage, submitWorkPackageResult } from "../lib/worker-registry-core"
+import { abandonWorkPackage, assignmentHoldsFiles, beginWorkPackageDispatch, claimWorkerFiles, commitWorkPackageDispatch, coordinatorSessionLineage, dispatchWorkPackage, failWorkPackageDispatch, markWorkPackageDispatchAmbiguous, recordWorkPackageVerification, registerWorkPackage, submitWorkPackageResult } from "../lib/worker-registry-core"
 import { parseSliceLifecycle, transitionSliceLifecycle } from "../lib/slice-lifecycle"
 import { createHash, randomUUID } from "node:crypto"
 import { readWorkerRegistry, updateWorkerRegistry, withWorkerRegistryLock, writeWorkerRegistry } from "../lib/worker-registry-store"
 import { updateScheduler, readScheduler } from "../lib/scheduler-store"
-import { admitAssignment, attachSession, readyQueue, runningSlots, startAssignment, stopAssignment } from "../lib/scheduler-core"
+import { admitAssignment, attachSession, canAdmitRouteCapacity, readyQueue, recordRouteUsage, requestStopAssignment, runningSlots, settleVerification, startAssignment, stopAssignment } from "../lib/scheduler-core"
+import { buildModelRegistry, readProvidersRegistry } from "../lib/provider-registry"
+import { selectModel, type SelectionResult } from "../lib/model-eligibility"
 import { validateWorkPackage } from "../lib/work-package"
-import { checkOpenCodeRuntimeContract, SUPPORTED_OPENCODE_RUNTIME_VERSION } from "../lib/open-code-runtime"
+import { checkOpenCodeRuntimeContract, createOpenCodeV2Adapter, MINIMUM_OPENCODE_RUNTIME_VERSION, SUPPORTED_OPENCODE_RUNTIME_MAJOR } from "../lib/open-code-runtime"
 import { runWorkspaceVerify } from "../scripts/workspace-verify"
 import { runIsolated } from "../lib/os-isolation-runner"
+import { attachTopLevelWorktreeSession, createAssignmentWorktree, safeRemoveWorktree, worktreeStatePath } from "../lib/worktree-manager"
 
 type Loose = Record<string, any>
 
@@ -297,6 +301,17 @@ function assertDispatchableTarget(agent: string, permissions: Awaited<ReturnType
   }
 }
 
+async function readProfileModelRoute(agent: string, configRoot: string): Promise<{ providerID: string; modelID: string } | null> {
+  try {
+    const content = await readFile(join(configRoot, "agents", agent + ".md"), "utf8")
+    const match = content.match(/^model:\s*([^/\s]+)\/([^\s]+)\s*$/m)
+    if (!match) return null
+    return { providerID: match[1], modelID: match[2] }
+  } catch {
+    return null
+  }
+}
+
 export async function discoverAgentProfiles(configRoot: string): Promise<string[]> {
   const entries = await readdir(join(configRoot, "agents"), { withFileTypes: true })
   return entries
@@ -327,9 +342,10 @@ export async function runGuardCanary(context: Loose, configRoot: string): Promis
 }> {
   const contract = checkOpenCodeRuntimeContract(context)
   if (contract.status !== "supported") {
-    throw new Error("guard canary failed: OpenCode runtime " + contract.version
-      + " does not match " + SUPPORTED_OPENCODE_RUNTIME_VERSION
-      + "; missing APIs: " + (contract.missing.join(",") || "none"))
+    const reason = contract.missing.length
+      ? "missing APIs: " + contract.missing.join(",")
+      : "unsupported version; requires " + SUPPORTED_OPENCODE_RUNTIME_MAJOR + ".x >= " + MINIMUM_OPENCODE_RUNTIME_VERSION
+    throw new Error("guard canary failed: OpenCode runtime " + contract.version + "; " + reason)
   }
 
   let profiles: string[]
@@ -867,6 +883,8 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
           expected_outputs: z.array(z.string()).min(1).max(12),
           acceptance_criteria: z.array(z.string()).min(1).max(16),
           verification_agent: z.string().min(1).max(80),
+          depends_on: z.array(z.string().min(1).max(120)).max(32).optional(),
+          max_attempts: z.number().int().min(1).max(10).optional(),
         },
         async execute(args, context) {
           const callerAgent = String(context.agent ?? "unknown").toLowerCase()
@@ -888,6 +906,8 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
               expected_outputs: args.expected_outputs,
               acceptance_criteria: args.acceptance_criteria,
               verification_agent: args.verification_agent,
+              depends_on: args.depends_on ?? [],
+              max_attempts: args.max_attempts,
             }, {
               activeSliceId: slice.sliceId,
               filesByScope: slice.filesByScope,
@@ -908,6 +928,8 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
               expected_outputs: candidate.expected_outputs,
               acceptance_criteria: candidate.acceptance_criteria,
               verification_agent: candidate.verification_agent,
+              depends_on: candidate.depends_on,
+              max_attempts: candidate.max_attempts,
             })
             await writeWorkerRegistry(registryFile, updated)
             return {
@@ -985,6 +1007,34 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
             evidence: args.evidence,
           }))
           const assignment = registry.assignments.find((entry) => entry.assignment_id === args.assignment_id)
+          await updateScheduler(resolve(root, ".opencode", "state", "scheduler.json"), (state) => {
+            const task = state.tasks.find((entry) => entry.task_id === args.assignment_id)
+            const expectedEpoch = task?.active_attempt?.lease_epoch ?? task?.lease_epoch ?? null
+            settleVerification(state, args.assignment_id, args.outcome === "pass",
+              args.outcome === "pass" ? "verification PASS recorded" : "verification FAIL recorded",
+              new Date().toISOString(), expectedEpoch)
+            return state
+          })
+          let worktreeCleanup: { removed: boolean; phase: string; preserved_dirty: boolean } | null = null
+          if (assignment?.status === "completed" && assignment.verification_outcome === "pass" && existsSync(worktreeStatePath(root))) {
+            // Phase 8/9B: a verified assignment may release its worktree only
+            // through the safe native removal path (clean status required).
+            try {
+              const res = await safeRemoveWorktree({
+                repoRoot: root,
+                assignmentId: args.assignment_id,
+                terminalSession: true,
+                integrationCompleted: true,
+              })
+              worktreeCleanup = {
+                removed: res.removed,
+                phase: res.record.phase,
+                preserved_dirty: res.record.phase === "preserved_dirty",
+              }
+            } catch {
+              /* worktree may not belong to this assignment */
+            }
+          }
           return boundedOutput({
             assignment_id: args.assignment_id,
             status: assignment?.status ?? "unknown",
@@ -992,6 +1042,7 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
             verified_by: context.sessionID,
             evidence: assignment?.verification_evidence ?? args.evidence,
             resources_released: assignment?.status === "completed",
+            ...(worktreeCleanup ? { worktree_cleanup: worktreeCleanup } : {}),
           })
         },
       }),
@@ -1016,25 +1067,51 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
             reason: args.reason,
           }))
           const assignment = registry.assignments.find((entry) => entry.assignment_id === args.assignment_id)
+          let worktreeCleanup: { removed: boolean; phase: string; preserved_dirty: boolean } | null = null
           if (assignment?.status === "abandoned") {
+            let pendingStop = false
             await updateScheduler(schedulerFile, (state) => {
-              stopAssignment(state, args.assignment_id, "abandoned", "abandoned by " + actor + ": " + args.reason, new Date().toISOString())
+              const task = state.tasks.find((entry) => entry.task_id === args.assignment_id)
+              const expectedEpoch = task?.active_attempt?.lease_epoch ?? null
+              const res = requestStopAssignment(state, args.assignment_id, expectedEpoch, "abandoned", "abandoned by " + actor + ": " + args.reason, new Date().toISOString())
+              pendingStop = res.pending_stop
               return state
             })
+            // Phase 9B: an abandoned assignment never auto-deletes its worktree.
+            // safeRemoveWorktree records the preserved state when present.
+            if (existsSync(worktreeStatePath(root))) {
+              try {
+                const res = await safeRemoveWorktree({
+                  repoRoot: root,
+                  assignmentId: args.assignment_id,
+                  terminalSession: true,
+                  integrationCompleted: false,
+                })
+                worktreeCleanup = {
+                  removed: res.removed,
+                  phase: res.record.phase,
+                  preserved_dirty: res.record.phase === "preserved_dirty",
+                }
+              } catch {
+                /* worktree may not belong to this assignment */
+              }
+            }
           }
           return boundedOutput({
             assignment_id: args.assignment_id,
             status: assignment?.status ?? "unknown",
             close_reason: assignment?.close_reason ?? null,
             resources_released: assignment?.status === "abandoned",
+            ...(worktreeCleanup ? { worktree_cleanup: worktreeCleanup } : {}),
           })
         },
       }),
 
       harness_dispatch_assignment: harnessTool({
-        description: "Create a child OpenCode session and asynchronously dispatch one preflight-registered work package to its declared agent. Root/Orchestrator only. Uses the agent profile's configured model; this tool never selects or overrides a model/provider.",
+        description: "Create a child OpenCode session and asynchronously dispatch one preflight-registered work package to its declared agent. Root/Orchestrator only. When isolated_worktree=true, creates a native git worktree with isolated CARGO_TARGET_DIR and dispatches a top-level session decoupled from parentID. Uses the agent profile's configured model; this tool never selects or overrides a model/provider.",
         args: {
           assignment_id: z.string().min(1).max(120),
+          isolated_worktree: z.boolean().optional(),
         },
         async execute(args, context) {
           const actor = String(context.agent ?? "unknown").toLowerCase()
@@ -1052,10 +1129,19 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
 
           const candidate = await withWorkerRegistryLock(registryFile + ".lock", async () => {
             const registry = await readWorkerRegistry(registryFile)
+            const lineage = coordinatorSessionLineage(registry, parentID)
+            if (lineage.rotation_required) {
+              throw new Error("COORDINATOR_ROTATION_REQUIRED: " + (lineage.reason ?? "coordinator session bounds exceeded") + "; start a fresh orchestrator session before dispatching more work packages")
+            }
             const assignment = registry.assignments.find((entry) => entry.assignment_id === args.assignment_id)
             if (!assignment) throw new Error("unknown work package '" + args.assignment_id + "'; run harness_validate_assignment first")
             if (assignment.status !== "ready" && assignment.status !== "dispatching") {
               throw new Error("work package '" + args.assignment_id + "' is not ready for dispatch (status=" + assignment.status + ")")
+            }
+            const unmet = (assignment.depends_on ?? []).filter((dependency: string) =>
+              registry.assignments.find((entry) => entry.assignment_id === dependency)?.status !== "completed")
+            if (unmet.length) {
+              throw new Error("work package '" + args.assignment_id + "' has incomplete dependencies: " + unmet.join(", "))
             }
             return assignment
           })
@@ -1063,27 +1149,97 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
           const permissions = await dispatchPermissionSummary(candidate.target_agent, configRoot)
           assertDispatchableTarget(candidate.target_agent, permissions)
 
+          // Phase 4A cold-start route eligibility & attestation check: when the
+          // workspace declares providers.json, verify the profile's declared
+          // route is catalogued and eligible (no silent substitution).
+          const profileRoute = await readProfileModelRoute(candidate.target_agent, configRoot)
+          let routeSelection: SelectionResult | null = null
+          const providersDoc = await readProvidersRegistry(root)
+          const routeKey = profileRoute ? `${profileRoute.providerID}:${profileRoute.modelID}` : null
+          if (providersDoc && profileRoute) {
+            const modelReg = buildModelRegistry(providersDoc)
+            const entry = modelReg.models.find((m) => m.provider === profileRoute.providerID && m.model_id === profileRoute.modelID)
+            if (entry) {
+              routeSelection = selectModel(modelReg, { variant: entry.variant, model_id: entry.model_id, require_tools: true })
+              const considered = routeSelection.considered.find((c) => c.model_id === profileRoute.modelID && c.provider === profileRoute.providerID)
+              if (considered && considered.verdict === "ineligible") {
+                throw new Error("route '" + routeKey + "' is ineligible: " + considered.blockers.join(", "))
+              }
+            }
+          }
+
           // Scheduler admission and slot grant: reserved capacity stays a floor,
           // so a dispatch that would starve verification is refused up front.
+          // A paused admission (Phase 12 guarded control) refuses dispatch before
+          // any registry or git mutation.
           let schedulerLease: number | null = null
+          let schedulerStatus: string | null = null
           await updateScheduler(schedulerFile, (state) => {
-            admitAssignment(state, { task_id: candidate.assignment_id, depends_on: [], role: "worker", slots: 1, priority: 0 })
+            if (state.admission_paused) throw new Error("scheduler admission is paused; resume scheduling before dispatching work packages")
+            if (routeKey && !canAdmitRouteCapacity(state, routeKey, 0)) {
+              throw new Error("ROUTE_CAPACITY_EXCEEDED: route '" + routeKey + "' reached RPM/TPM limit")
+            }
+            admitAssignment(state, {
+              task_id: candidate.assignment_id,
+              depends_on: candidate.depends_on ?? [],
+              role: "worker",
+              slots: 1,
+              priority: 0,
+              max_attempts: candidate.max_attempts,
+            })
             schedulerLease = startAssignment(state, candidate.assignment_id)
+            schedulerStatus = state.tasks.find((task) => task.task_id === candidate.assignment_id)?.status ?? null
+            if (schedulerLease !== null && routeKey) recordRouteUsage(state, routeKey, 0)
             return state
           })
           if (schedulerLease === null) {
+            if (schedulerStatus === "pending") {
+              throw new Error("work package '" + candidate.assignment_id + "' is waiting on scheduler dependencies")
+            }
+            if (schedulerStatus === "blocked") {
+              const task = (await readScheduler(schedulerFile, true)).tasks.find((entry) => entry.task_id === candidate.assignment_id)
+              throw new Error("work package '" + candidate.assignment_id + "' cannot start: " + (task?.reason ?? "blocked"))
+            }
             await updateScheduler(schedulerFile, (state) => {
-              stopAssignment(state, candidate.assignment_id, "blocked", "no execution slot available under reserved capacity", new Date().toISOString())
+              stopAssignment(state, candidate.assignment_id, null, "blocked", "no execution slot available under reserved capacity", new Date().toISOString())
               return state
             })
             throw new Error("no execution slot available: reserved verification/recovery capacity cannot be consumed by workers")
           }
           const stopSchedulerTask = async (status: "blocked" | "abandoned", reason: string) => {
             await updateScheduler(schedulerFile, (state) => {
-              stopAssignment(state, candidate.assignment_id, status, reason, new Date().toISOString())
+              stopAssignment(state, candidate.assignment_id, schedulerLease, status, reason, new Date().toISOString())
               return state
             })
           }
+          const requestStopSchedulerTask = async (status: "blocked" | "abandoned", reason: string) => {
+            await updateScheduler(schedulerFile, (state) => {
+              requestStopAssignment(state, candidate.assignment_id, schedulerLease, status, reason, new Date().toISOString())
+              return state
+            })
+          }
+
+          // Phase 8: when isolated_worktree=true, create a native git worktree
+          // with an isolated CARGO_TARGET_DIR under the repository mutex and
+          // launch the worker as a top-level OpenCode session at that worktree
+          // directory (decoupled from OpenCode parentID).
+          let worktree: { path: string; cargoTargetDir: string } | null = null
+          if (args.isolated_worktree) {
+            try {
+              const created = await createAssignmentWorktree({
+                repoRoot: root,
+                assignmentId: candidate.assignment_id,
+                logicalParentSessionId: parentID,
+              })
+              if (created.phase === "active") {
+                worktree = { path: created.worktree_path, cargoTargetDir: created.cargo_target_dir }
+              }
+            } catch (error) {
+              await stopSchedulerTask("blocked", "worktree creation failed: " + (error instanceof Error ? error.message : String(error)))
+              throw error
+            }
+          }
+          const sessionDirectory = worktree?.path ?? root
 
           // Two-phase dispatch (T-11): persist the intent before any SDK call so
           // a crash after session.create cannot cause a blind duplicate.
@@ -1097,27 +1253,37 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
 
           let createdResult: any
           try {
+            const roleInstance = createRoleInstance({
+              role_instance_id: candidate.assignment_id + ":epoch-" + schedulerLease,
+              assignment_id: candidate.assignment_id,
+              profile_name: candidate.target_agent,
+              writable_paths: candidate.writable_paths,
+              lease_epoch: schedulerLease,
+            })
+            const compiledPermissions = compileRoleSessionPermissions(roleInstance)
+            const createBody: Record<string, unknown> = {
+              title: "[assignment " + candidate.assignment_id + "] " + candidate.objective.slice(0, 72),
+              agent: candidate.target_agent,
+              permissions: compiledPermissions,
+            }
+            if (!worktree) createBody.parentID = parentID
             createdResult = await client.session.create({
-              body: {
-                parentID,
-                title: "[assignment " + candidate.assignment_id + "] " + candidate.objective.slice(0, 72),
-                agent: candidate.target_agent,
-              },
-              query: { directory: root },
+              body: createBody,
+              query: { directory: sessionDirectory },
             })
           } catch (error) {
             // Session creation threw: the intent is resolved as blocked, never
-            // redispatched blindly. If create actually succeeded remotely the
-            // assignment becomes an unproven dispatch for operator reconcile.
+            // redispatched blindly. Because the remote session may or may not
+            // have been created, retain the slot via pending-stop for reconcile.
             await updateWorkerRegistry(registryFile, (registry) =>
               markWorkPackageDispatchAmbiguous(registry, { assignmentID: args.assignment_id, dispatchNonce, reason: error instanceof Error ? error.message : String(error) }))
-            await stopSchedulerTask("blocked", "session.create failed: " + (error instanceof Error ? error.message : String(error)))
+            await requestStopSchedulerTask("blocked", "session.create failed (ambiguous): " + (error instanceof Error ? error.message : String(error)))
             throw error
           }
           if (createdResult?.error) {
             await updateWorkerRegistry(registryFile, (registry) =>
               markWorkPackageDispatchAmbiguous(registry, { assignmentID: args.assignment_id, dispatchNonce, reason: String(createdResult.error) }))
-            await stopSchedulerTask("blocked", "session.create failed: " + String(createdResult.error))
+            await requestStopSchedulerTask("blocked", "session.create failed (ambiguous): " + String(createdResult.error))
             throw new Error("session.create failed: " + String(createdResult.error))
           }
           const child = createdResult?.data ?? createdResult
@@ -1125,7 +1291,7 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
           if (!sessionID) {
             await updateWorkerRegistry(registryFile, (registry) =>
               markWorkPackageDispatchAmbiguous(registry, { assignmentID: args.assignment_id, dispatchNonce, reason: "session.create returned no child session ID" }))
-            await stopSchedulerTask("blocked", "session.create returned no child session ID")
+            await requestStopSchedulerTask("blocked", "session.create returned no child session ID (ambiguous)")
             throw new Error("session.create returned no child session ID")
           }
 
@@ -1143,28 +1309,41 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
                 dispatchNonce,
                 sessionID,
                 agent: current.target_agent,
+                parentSessionID: parentID,
               })
               await writeWorkerRegistry(registryFile, updated)
               return { assignment: current, sessionID, capability, permissions }
             })
           } catch (error) {
+            let deleted = false
             try {
-              await client.session.delete({ path: { id: sessionID }, query: { directory: root } })
-            } catch { /* preserve the original registry error */ }
-            await stopSchedulerTask("blocked", "dispatch commit failed: " + (error instanceof Error ? error.message : String(error)))
+              const delResult: any = await client.session.delete({ path: { id: sessionID }, query: { directory: root } })
+              deleted = !delResult?.error
+            } catch { /* ambiguous delete outcome: retain slot pending reconciliation */ }
+            if (deleted) {
+              await stopSchedulerTask("blocked", "dispatch commit failed: " + (error instanceof Error ? error.message : String(error)))
+            } else {
+              await requestStopSchedulerTask("blocked", "dispatch commit failed (session.delete unconfirmed): " + (error instanceof Error ? error.message : String(error)))
+            }
             throw error
           }
           // The durable dispatch commit succeeded. The scheduler attempt keeps
           // running: its slot represents the live child session and is released
           // by the worker-registry plugin when the session reaches a terminal
-          // state. The session id is attached under the same lease epoch.
+          // state. The session id is attached under the captured lease epoch.
           await updateScheduler(schedulerFile, (state) => {
-            const task = state.tasks.find((entry) => entry.task_id === candidate.assignment_id)
-            if (task?.status === "running" && task.active_attempt) {
-              attachSession(state, candidate.assignment_id, task.active_attempt.lease_epoch, sessionID, new Date().toISOString())
-            }
+            attachSession(state, candidate.assignment_id, schedulerLease!, sessionID, new Date().toISOString())
             return state
           })
+          // Record the worker as a top-level OpenCode session at the worktree
+          // directory (Phase 8): logical lineage is independent of parentID.
+          if (worktree) {
+            try {
+              await attachTopLevelWorktreeSession({ repoRoot: root, assignmentId: candidate.assignment_id, topLevelSessionId: sessionID })
+            } catch (error) {
+              console.warn("[harness-tools] worktree session attachment failed:", error instanceof Error ? error.message : String(error))
+            }
+          }
 
           const prompt = [
             "You have been assigned one registered OpenCode Dev work package. Follow this contract exactly.",
@@ -1229,7 +1408,7 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
           try {
             const promptResult: any = await client.session.promptAsync({
               path: { id: prepared.sessionID },
-              query: { directory: root },
+              query: { directory: sessionDirectory },
               body: {
                 agent: prepared.assignment.target_agent,
                 parts: [{ type: "text", text: prompt }],
@@ -1241,9 +1420,16 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
               assignment_id: prepared.assignment.assignment_id,
               target_agent: prepared.assignment.target_agent,
               session_id: prepared.sessionID,
-              parent_session_id: parentID,
+              parent_session_id: worktree ? null : parentID,
+              logical_parent_session_id: parentID,
+              worktree_path: worktree?.path ?? null,
+              cargo_target_dir: worktree?.cargoTargetDir ?? null,
               model_override: null,
-              note: "The child session was created and the prompt accepted. The worker must claim its exact registered paths before editing.",
+              route: routeKey,
+              route_eligibility: routeSelection?.selected ? "eligible" : routeKey ? "unverified" : null,
+              note: worktree
+                ? "The top-level worktree session was created and the prompt accepted. Logical lineage is recorded in WorktreeRegistry."
+                : "The child session was created and the prompt accepted. The worker must claim its exact registered paths before editing.",
             }, 12_000)
           } catch (error) {
             const reason = error instanceof Error ? error.message : String(error)
@@ -1253,10 +1439,17 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
               reason,
             }))
             const assignment = registry.assignments.find((entry) => entry.assignment_id === prepared.assignment.assignment_id)
-            await updateScheduler(schedulerFile, (state) => {
-              stopAssignment(state, prepared.assignment.assignment_id, "blocked", "prompt delivery failed: " + reason, new Date().toISOString())
-              return state
-            })
+            // Only record a pending stop for the exact dispatched lease; never
+            // release capacity until terminal confirmation arrives. Do not
+            // downgrade a task whose registry assignment is already claimed.
+            let pendingStop = false
+            if (assignment?.status === "blocked") {
+              await updateScheduler(schedulerFile, (state) => {
+                const res = requestStopAssignment(state, prepared.assignment.assignment_id, schedulerLease, "blocked", "prompt delivery failed: " + reason, new Date().toISOString())
+                pendingStop = res.pending_stop
+                return state
+              })
+            }
             let abort = "not attempted because the assignment is no longer merely dispatched"
             if (assignment?.status === "blocked") {
               try {
@@ -1275,7 +1468,10 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
               session_id: prepared.sessionID,
               dispatch_error: reason,
               abort,
-              note: "Dispatch was not confirmed. The reservation remains held until the child session is reconciled and the assignment is explicitly closed or resumed.",
+              pending_stop: pendingStop,
+              note: pendingStop
+                ? "Dispatch was not confirmed. Abort was requested, and the execution slot remains reserved pending confirmed worker termination."
+                : "Dispatch was not confirmed. The reservation remains held until the child session is reconciled and the assignment is explicitly closed or resumed.",
             }, 12_000)
           }
         },
@@ -1325,39 +1521,7 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
 }
 
 export function createV2SessionAdapter(ctx: any) {
-  return {
-    session: {
-      create: (input: any) => ctx.session.create({
-        ...(input?.body ?? {}),
-      }),
-      delete: (input: any) => ctx.session.remove({
-        sessionID: String(input?.path?.id ?? ""),
-      }),
-      abort: (input: any) => ctx.session.interrupt({
-        sessionID: String(input?.path?.id ?? ""),
-      }),
-      promptAsync: (input: any) => {
-        const sessionID = String(input?.path?.id ?? "").trim()
-        const parts = Array.isArray(input?.body?.parts) ? input.body.parts : []
-        const text = parts
-          .filter((part: any) => part?.type === "text" && typeof part.text === "string")
-          .map((part: any) => part.text)
-          .join("\n")
-          .trim()
-        if (!sessionID || !text) {
-          throw new Error("asynchronous dispatch requires a child session ID and non-empty text prompt")
-        }
-        // OpenCode 2.5 routes background work through the inbox-aware session.prompt
-        // API. The child session is created with its target agent, so no model or
-        // agent override is supplied when the prompt is resumed.
-        return ctx.session.prompt({
-          sessionID,
-          text,
-          resume: true,
-        })
-      },
-    },
-  }
+  return createOpenCodeV2Adapter(ctx)
 }
 
 export default Plugin.define({

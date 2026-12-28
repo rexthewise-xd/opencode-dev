@@ -14,7 +14,7 @@ const workspace = await mkdtemp(join(tmpdir(), "opencode-gate0-permissions-"))
 const logFile = join(runtimeRoot, "server.log")
 const mockLogFile = join(runtimeRoot, "mock.log")
 const mockBLogFile = join(runtimeRoot, "mock-b.log")
-const candidate = join(root, "node_modules/.cache/orchestration-conformance/bin/opencode")
+const candidate = process.env.GATE0_CANDIDATE ?? join(root, "node_modules/.cache/orchestration-conformance/bin/opencode")
 const clientScript = resolve(process.argv[2] ?? join(root, "scripts/conformance/gate0-permissions-client.mjs"))
 const mockScript = join(root, "scripts/conformance/gate0-mock-server.mjs")
 
@@ -85,7 +85,7 @@ const baseUrl = `http://127.0.0.1:${apiPort}`
 const password = randomBytes(32).toString("base64url")
 const projectConfig = JSON.parse(await readFile(join(workspace, "opencode.json"), "utf8"))
 projectConfig.providers.mock.settings.baseURL = `http://127.0.0.1:${mockPort}/v1`
-if (["gate0-output-client.mjs", "gate0-routing-client.mjs", "gate0-headless-harness-client.mjs"].includes(basename(clientScript))) {
+if (["gate0-output-client.mjs", "gate0-routing-client.mjs", "gate0-headless-client.mjs", "gate0-headless-harness-client.mjs"].includes(basename(clientScript))) {
   const pluginRoot = join(root, "node_modules/.cache/orchestration-conformance/runtime/plugins")
   projectConfig.plugins = [join(pluginRoot, "harness-tools"), join(pluginRoot, "canary")]
   projectConfig.agents.conformance.permissions = [

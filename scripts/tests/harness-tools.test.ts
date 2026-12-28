@@ -6,6 +6,8 @@ import { spawnSync } from "node:child_process"
 import HarnessTools, { createHarnessToolHooks, createV2SessionAdapter, discoverAgentProfiles, runGuardCanary } from "../../plugins/harness-tools"
 import { applyWorkerEvent, emptyWorkerRegistry } from "../../lib/worker-registry-core"
 import { writeWorkerRegistry } from "../../lib/worker-registry-store"
+import { readWorktreeRegistry } from "../../lib/worktree-manager"
+import { executeGuardedControl } from "../../lib/operational-visibility"
 
 const repoRoot = resolve(import.meta.dir, "../..")
 
@@ -643,6 +645,14 @@ test("harness_dispatch_assignment creates a child session and uses the configure
     expect(calls[0].args.body.parentID).toBe(env.context.sessionID)
     expect(calls[0].args.body.agent).toBe("coder")
     expect(calls[0].args.body).not.toHaveProperty("model")
+    expect(calls[0].args.body.permissions).toEqual(expect.arrayContaining([
+      { action: "*", resource: "*", effect: "deny" },
+      { action: "subagent", resource: "*", effect: "deny" },
+      { action: "execute", resource: "*", effect: "deny" },
+      { action: "session.move", resource: "*", effect: "deny" },
+      { action: "edit", resource: "src/one.rs", effect: "allow" },
+      { action: "write", resource: "src/one.rs", effect: "allow" },
+    ]))
     expect(calls[1].args.body.agent).toBe("coder")
     expect(calls[1].args.body).not.toHaveProperty("model")
     const handoff = calls[1].args.body.parts[0].text
@@ -697,7 +707,56 @@ test("harness_dispatch_assignment blocks and aborts a child when asynchronous pr
     expect(registry.assignments[0].status).toBe("blocked")
     // The scheduler stops the attempt when prompt delivery fails.
     const scheduler = JSON.parse(await readFile(join(env.root, ".opencode", "state", "scheduler.json"), "utf8"))
-    expect(scheduler.tasks.find((task: any) => task.task_id === "task-dispatch-error")?.status).toBe("blocked")
+    expect(scheduler.tasks.find((task: any) => task.task_id === "task-dispatch-error")?.status).toBe("running")
+    expect(scheduler.tasks.find((task: any) => task.task_id === "task-dispatch-error")?.active_attempt?.stop_requested_at).toBeTruthy()
+    expect(scheduler.tasks.find((task: any) => task.task_id === "task-dispatch-error")?.active_attempt?.stop_disposition).toBe("blocked")
+    expect(result.pending_stop).toBe(true)
+  } finally {
+    await env.cleanup()
+  }
+})
+
+test("delayed or rejected abort retains scheduler slot and blocks replacement task dispatch", async () => {
+  const env = await setupAgent("orchestrator")
+  const { writeScheduler, readScheduler } = await import("../../lib/scheduler-store")
+  const { emptyScheduler, runningSlots } = await import("../../lib/scheduler-core")
+  let abortStarted = false
+  let releaseAbort!: () => void
+  const abortGate = new Promise<void>((resolveGate) => { releaseAbort = resolveGate })
+  try {
+    await registerAssignment(env, "task-abort-1", "coder", ["src/one.rs"])
+    await registerAssignment(env, "task-abort-2", "coder", ["src/two.rs"])
+    // 3 slots: 1 verifier, 1 recovery reserved => exactly 1 worker slot.
+    await writeScheduler(join(env.root, ".opencode", "state", "scheduler.json"), emptyScheduler({ total_slots: 3, reserved: { coordinator: 0, verifier: 1, recovery: 1 } }))
+    const client = {
+      session: {
+        create: async (args: any) => ({ data: { id: args.body.title.includes("task-abort-1") ? "child-abort-1" : "child-abort-2" } }),
+        promptAsync: async (args: any) => args.path.id === "child-abort-1" ? { error: "simulated timeout" } : { data: undefined },
+        abort: async () => {
+          abortStarted = true
+          await abortGate
+          throw new Error("abort rejected: no acknowledgement")
+        },
+        delete: async () => ({ data: undefined }),
+      },
+    }
+    const plugin: any = await createHarnessToolHooks({ directory: env.root, worktree: env.root, client } as any, { configDirectory: env.configDirectory })
+    const dispatch1 = plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-abort-1" }, env.context)
+    while (!abortStarted) await new Promise((r) => setTimeout(r, 5))
+
+    // While abort is pending, slot must remain occupied and task-abort-2 must be refused.
+    const during = await readScheduler(join(env.root, ".opencode", "state", "scheduler.json"))
+    expect(runningSlots(during).total).toBe(1)
+    await expect(plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-abort-2" }, env.context)).rejects.toThrow("no execution slot available")
+
+    // After abort rejects, slot MUST still remain occupied.
+    releaseAbort()
+    const result1 = JSON.parse(await dispatch1)
+    expect(result1.pending_stop).toBe(true)
+    expect(result1.abort).toContain("abort failed")
+    const after = await readScheduler(join(env.root, ".opencode", "state", "scheduler.json"))
+    expect(runningSlots(after).total).toBe(1)
+    expect(after.tasks.find((t: any) => t.task_id === "task-abort-1")?.active_attempt?.stop_requested_at).toBeTruthy()
   } finally {
     await env.cleanup()
   }
@@ -898,7 +957,7 @@ test("OpenCode v2 dispatch adapter uses native session lifecycle and inbox promp
 
   expect(created).toEqual({ id: "child-v2" })
   expect(calls).toEqual([
-    { method: "create", input: { parentID: "parent-v2", title: "child task", agent: "coder" } },
+    { method: "create", input: { parentID: "parent-v2", title: "child task", agent: "coder", location: { directory: "/tmp/project" } } },
     { method: "remove", input: { sessionID: "child-v2" } },
     { method: "interrupt", input: { sessionID: "child-v2" } },
     { method: "prompt", input: { sessionID: "child-v2", text: "Run the assigned work.", resume: true } },
@@ -1063,5 +1122,226 @@ test("setup dispatches zero tools when the guard canary fails (T-06)", async () 
     expect(registered).toEqual([])
   } finally {
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+test("harness_dispatch_assignment with isolated_worktree launches top-level session and cleans up on pass", async () => {
+  const env = await setupAgent("orchestrator")
+  const calls: any[] = []
+  try {
+    spawnSync("git", ["init", "-q"], { cwd: env.root })
+    spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: env.root })
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: env.root })
+    spawnSync("git", ["add", "src/one.rs"], { cwd: env.root })
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: env.root })
+
+    await registerAssignment(env, "task-wt-dispatch", "coder", ["src/one.rs"])
+    const client = {
+      session: {
+        create: async (args: any) => { calls.push({ method: "create", args }); return { data: { id: "wt-top-sess-1" } } },
+        promptAsync: async (args: any) => { calls.push({ method: "promptAsync", args }); return { data: undefined } },
+      },
+    }
+    const plugin: any = await createHarnessToolHooks({
+      directory: env.root,
+      worktree: env.root,
+      client,
+    } as any, { configDirectory: env.configDirectory })
+
+    const res = JSON.parse(await plugin.tool.harness_dispatch_assignment.execute({
+      assignment_id: "task-wt-dispatch",
+      isolated_worktree: true,
+    }, env.context))
+    expect(res.status).toBe("dispatched")
+    expect(res.parent_session_id).toBeNull()
+    expect(res.logical_parent_session_id).toBe(env.context.sessionID)
+    expect(res.worktree_path).toContain("task-wt-dispatch")
+    expect(res.cargo_target_dir).toContain("task-wt-dispatch")
+    // Top-level OpenCode session at worktree directory: body must NOT carry parentID.
+    expect(calls[0].args.body).not.toHaveProperty("parentID")
+    expect(calls[0].args.query.directory).toBe(res.worktree_path)
+
+    const wtReg = await readWorktreeRegistry(env.root)
+    const entry = wtReg.worktrees.find((w) => w.assignment_id === "task-wt-dispatch")
+    expect(entry?.logical_parent_session_id).toBe(env.context.sessionID)
+    expect(entry?.top_level_session_id).toBe("wt-top-sess-1")
+
+    // Complete claim/result/verify -> clean worktree is safely removed via native git worktree remove.
+    const coderCtx = { ...env.context, agent: "coder", sessionID: "wt-top-sess-1" }
+    await env.hooks.tool.harness_claim.execute({ slice_id: "slice-01", files: ["src/one.rs"], assignment_id: "task-wt-dispatch" }, coderCtx)
+    await env.hooks.tool.harness_submit_result.execute({
+      assignment_id: "task-wt-dispatch",
+      summary: "done",
+      changed_paths: ["src/one.rs"],
+      decisions: [],
+      blockers: [],
+      checks_run: ["cargo check"],
+    }, coderCtx)
+    const regFile = join(env.root, ".opencode", "state", "worker-registry.json")
+    let reg = JSON.parse(await readFile(regFile, "utf8"))
+    reg = applyWorkerEvent(reg, { type: "session.text.ended", data: { sessionID: "wt-top-sess-1", assistantMessageID: "m1", text: "ok" } }, null)
+    reg = applyWorkerEvent(reg, { type: "session.step.ended", data: { sessionID: "wt-top-sess-1", assistantMessageID: "m1", finish: "stop" } }, null)
+    reg = applyWorkerEvent(reg, { type: "session.execution.succeeded", data: { sessionID: "wt-top-sess-1" } }, null)
+    await writeWorkerRegistry(regFile, reg)
+
+    const verifyRes = JSON.parse(await plugin.tool.harness_record_verification.execute({
+      assignment_id: "task-wt-dispatch",
+      outcome: "pass",
+      evidence: ["cargo check: pass"],
+    }, { ...env.context, agent: "verifier", sessionID: "verifier-wt" }))
+    expect(verifyRes.worktree_cleanup).toEqual({ removed: true, phase: "removed", preserved_dirty: false })
+  } finally {
+    await env.cleanup()
+  }
+}, 30_000)
+
+test("harness_dispatch_assignment refuses new admissions when pause_admission is active", async () => {
+  const env = await setupAgent("orchestrator")
+  try {
+    await registerAssignment(env, "task-paused-1", "coder", ["src/one.rs"])
+    await executeGuardedControl({
+      workspaceRoot: env.root,
+      action: "pause_admission",
+      assignmentId: "",
+      actor: "orchestrator",
+      reason: "pause test",
+    })
+    const client = { session: { create: async () => ({ data: { id: "never" } }), promptAsync: async () => ({ data: undefined }) } }
+    const plugin: any = await createHarnessToolHooks({ directory: env.root, worktree: env.root, client } as any, { configDirectory: env.configDirectory })
+    await expect(plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-paused-1" }, env.context))
+      .rejects.toThrow("admission is paused")
+  } finally {
+    await env.cleanup()
+  }
+})
+
+test("harness_validate_assignment and dispatch enforce depends_on DAG and unlock after verifier PASS", async () => {
+  const env = await setupAgent("orchestrator")
+  try {
+    await env.hooks.tool.harness_validate_assignment.execute({
+      assignment_id: "task-dep-a",
+      target_agent: "coder",
+      objective: "Upstream task A",
+      slice_id: "slice-01",
+      input_paths: [],
+      writable_paths: ["src/one.rs"],
+      expected_outputs: ["src/one.rs updated"],
+      acceptance_criteria: ["Check A passes"],
+      verification_agent: "verifier",
+    }, env.context)
+    await expect(env.hooks.tool.harness_validate_assignment.execute({
+      assignment_id: "task-dep-bad",
+      target_agent: "coder",
+      objective: "Unknown dep",
+      slice_id: "slice-01",
+      input_paths: [],
+      writable_paths: ["src/two.rs"],
+      expected_outputs: ["src/two.rs updated"],
+      acceptance_criteria: ["Check B passes"],
+      verification_agent: "verifier",
+      depends_on: ["missing-upstream"],
+    }, env.context)).rejects.toThrow("unknown assignment")
+
+    await env.hooks.tool.harness_validate_assignment.execute({
+      assignment_id: "task-dep-b",
+      target_agent: "coder",
+      objective: "Downstream task B",
+      slice_id: "slice-01",
+      input_paths: [],
+      writable_paths: ["src/two.rs"],
+      expected_outputs: ["src/two.rs updated"],
+      acceptance_criteria: ["Check B passes"],
+      verification_agent: "verifier",
+      depends_on: ["task-dep-a"],
+    }, env.context)
+
+    let seq = 0
+    const client = {
+      session: {
+        create: async () => ({ data: { id: "sess-dep-" + (++seq) } }),
+        promptAsync: async () => ({ data: undefined }),
+      },
+    }
+    const plugin: any = await createHarnessToolHooks({ directory: env.root, worktree: env.root, client } as any, { configDirectory: env.configDirectory })
+    await expect(plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-dep-b" }, env.context))
+      .rejects.toThrow("incomplete dependencies")
+
+    const dispA = JSON.parse(await plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-dep-a" }, env.context))
+    const coderCtx = { ...env.context, agent: "coder", sessionID: dispA.session_id }
+    await env.hooks.tool.harness_claim.execute({ slice_id: "slice-01", files: ["src/one.rs"], assignment_id: "task-dep-a" }, coderCtx)
+    await env.hooks.tool.harness_submit_result.execute({
+      assignment_id: "task-dep-a",
+      summary: "Done A",
+      changed_paths: ["src/one.rs"],
+      decisions: [],
+      blockers: [],
+      checks_run: ["cargo check"],
+    }, coderCtx)
+    const regFile = join(env.root, ".opencode", "state", "worker-registry.json")
+    let reg = JSON.parse(await readFile(regFile, "utf8"))
+    reg = applyWorkerEvent(reg, { type: "session.text.ended", data: { sessionID: dispA.session_id, assistantMessageID: "m-a", text: "ok" } }, null)
+    reg = applyWorkerEvent(reg, { type: "session.step.ended", data: { sessionID: dispA.session_id, assistantMessageID: "m-a", finish: "stop" } }, null)
+    reg = applyWorkerEvent(reg, { type: "session.execution.succeeded", data: { sessionID: dispA.session_id } }, null)
+    await writeWorkerRegistry(regFile, reg)
+
+    await plugin.tool.harness_record_verification.execute({
+      assignment_id: "task-dep-a",
+      outcome: "pass",
+      evidence: ["cargo check: pass"],
+    }, { ...env.context, agent: "verifier", sessionID: "verifier-dep" })
+
+    const dispB = JSON.parse(await plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-dep-b" }, env.context))
+    expect(dispB.status).toBe("dispatched")
+  } finally {
+    await env.cleanup()
+  }
+})
+
+test("harness_dispatch_assignment enforces providers.json route eligibility and scheduler RPM/TPM capacity", async () => {
+  const env = await setupAgent("orchestrator")
+  try {
+    await registerAssignment(env, "task-route-ok", "coder", ["src/one.rs"])
+    await writeFile(join(env.root, "providers.json"), JSON.stringify({
+      version: 1,
+      providers: [{
+        provider_id: "gproxy",
+        models: [{
+          model_id: "coder",
+          variant: "coding",
+          capabilities: { tool_call: true },
+          provenance: "uncatalogued_fallback",
+          verified_at: null,
+        }],
+      }],
+    }))
+    const client = { session: { create: async () => ({ data: { id: "child-route-1" } }), promptAsync: async () => ({ data: undefined }), abort: async () => ({}), delete: async () => ({}) } }
+    const plugin: any = await createHarnessToolHooks({ directory: env.root, worktree: env.root, client } as any, { configDirectory: env.configDirectory })
+    await expect(plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-route-ok" }, env.context))
+      .rejects.toThrow("is ineligible")
+
+    await writeFile(join(env.root, "providers.json"), JSON.stringify({
+      version: 1,
+      providers: [{
+        provider_id: "gproxy",
+        models: [{
+          model_id: "coder",
+          variant: "coding",
+          capabilities: { tool_call: true },
+          provenance: "verified_catalog",
+          verified_at: new Date().toISOString(),
+        }],
+      }],
+    }))
+    const schedFile = join(env.root, ".opencode", "state", "scheduler.json")
+    const { emptyScheduler, recordRouteUsage } = await import("../../lib/scheduler-core")
+    const { writeScheduler } = await import("../../lib/scheduler-store")
+    const sched = emptyScheduler({ total_slots: 4, reserved: { coordinator: 0, verifier: 1, recovery: 1 }, route_limits: { "gproxy:coder": { rpm: 1 } } })
+    recordRouteUsage(sched, "gproxy:coder", 100)
+    await writeScheduler(schedFile, sched)
+
+    await expect(plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-route-ok" }, env.context))
+      .rejects.toThrow("ROUTE_CAPACITY_EXCEEDED")
+  } finally {
+    await env.cleanup()
   }
 })

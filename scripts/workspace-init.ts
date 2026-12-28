@@ -903,6 +903,20 @@ async function runModeBScaffold(dir: string, arch: Archetype, explicitName?: str
 
   writeFileSync(join(dir, "rustfmt.toml"), `edition = "${stack.rustEdition}"\n`, "utf8")
 
+  // Ensure rust-toolchain.toml is available for the isolated cargo command
+  const toolchainSrc = STACK_TOML_PATH
+  const toolchainDst = join(dir, "rust-toolchain.toml")
+  if (existsSync(toolchainSrc) && !existsSync(toolchainDst)) {
+    try {
+      symlinkSync(toolchainSrc, toolchainDst)
+    } catch (e) {
+      // Fallback if symlink fails (e.g. Windows), write a copy
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') {
+        copyFileSync(toolchainSrc, toolchainDst)
+      }
+    }
+  }
+
   const clippyTpl = join(tplBase, "clippy.toml")
   if (existsSync(clippyTpl)) copyFileSync(clippyTpl, join(dir, "clippy.toml"))
 

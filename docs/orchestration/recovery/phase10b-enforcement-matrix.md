@@ -61,8 +61,55 @@ isolation claim.
 - OS isolation is Linux-only (bubblewrap). macOS/Windows adapters are
   **unsupported**: any such path is disabled, not unisolated.
 - The runner masks a fixed credential set; any credential outside that set but
-  inside the read-only host tree is readable (the concern is the writable
-  boundary, not read-only disclosure).
+  inside an allow-listed host tree (`/usr`, `/lib*`, `/bin`, `/sbin`, `/etc`,
+  the pinned Rust toolchain directory) is readable (the concern is the writable
+  boundary, not read-only disclosure). Masks are applied after every other
+  mount, so a mask always wins over a previously mounted directory.
+- The private per-invocation Rust runtime staging directory is bound **read-only**
+  (`--ro-bind`, mode 0700) and holds only the generated non-secret Cargo config,
+  permitted gate executables (`cargo-nextest`, `cargo-deny`), and empty cache
+  mountpoints. The **workspace is the only writable host-backed bind**. Host
+  `registry`, `git`, and `advisory-dbs` caches are exposed as read-only overlay
+  lower layers via `--overlay-src` + `--tmp-overlay` (fail-closed if overlay
+  support is unavailable; full cache contents remain readable, so cross-project
+  cache confidentiality is not solved). On the tested host, preparation fell from
+  ~1.96 s (full cache copy) to ~139 ms with zero cache bytes copied (host-specific
+  measurement, not a guarantee).
+- **Overlay upper-layer tmpfs & memory**: for each invocation, all three Cargo
+  overlay upper layers share that invocation's private sandbox-root tmpfs (`/`),
+  not host `/tmp`. Each invocation gets a separate mount with its own nominal
+  size ceiling (Linux default: 50% of `MemTotal`), which is neither a reserved
+  allocation nor a host-wide quota. All concurrent invocations compete for global
+  RAM and swap (tmpfs may use swap), so heavy concurrent writes can cause
+  host-wide memory pressure. `df` after a gate measures persistent upper-layer
+  usage at that point, not necessarily transient peak usage. Host-specific
+  measurements (not guarantees or cold-cache/worst-case bounds): ~15.3 GiB host
+  RAM, ~7.48 GiB nominal sandbox-root tmpfs per invocation, 3 × 32 MiB = 96 MiB
+  aggregate for concurrent synthetic writers, and 0 B persistent upper-layer
+  growth across warm offline `check`/`clippy`/`nextest`/`deny` runs.
+- **No global `runIsolated()` concurrency cap**: `lib/scheduler-core.ts`
+  defaults to `total_slots: 4` (`reserved: { coordinator: 0, verifier: 1,
+  recovery: 1 }`) enforced for scheduled task slots only (no hard upper cap on
+  `total_slots`). Callers of `runIsolated()` in `plugins/`, `lib/`, and
+  `scripts/` can invoke it concurrently outside scheduler slot accounting. The
+  scheduler limit is a configured execution limit, not a proven safe memory
+  limit, and no fixed safe concurrency limit has been established. Cgroup memory
+  controls are a possible future safeguard (not currently implemented).
+- Overlay upper layers are kernel-reclaimed when the sandbox mount namespace
+  exits, including on `SIGKILL`. Abrupt termination (`SIGKILL`) cannot run the
+  process-level cleanup handler and can still leave the small host-backed
+  runtime staging and mask directories behind; there is deliberately no broad
+  startup cleanup that could delete a concurrent run's directories.
+- **Signal semantics**: the runner registers one coordinated SIGINT and one
+  coordinated SIGTERM handler per process (lazily, on the first invocation).
+  On a signal it terminates every active isolated child, waits (bounded, 5s)
+  for them to exit, removes every active invocation's staging and mask
+  directories, then exits with 130 (SIGINT) or 143 (SIGTERM). Pre-existing
+  application signal handlers are not removed or replaced; the runner's handler
+  calls `process.exit` last so its exit status wins. Normal completion, abort,
+  and spawn failure all clean up idempotently. Concurrent invocations are safe:
+  each tracks its own resources, and the coordinator cleans all of them before
+  exiting.
 - `session.move`/Code Mode/native subagent surfaces are denied in the declared
   profiles and mechanically checked by `profile-exposure` (workers deny delegation
   and `execute`; the orchestrator delegates only to worker roles and is denied

@@ -10,13 +10,26 @@ import {
   type ActiveSlice,
   type WorkerRegistry,
 } from "../lib/worker-registry-core"
-import { completeAttempt, stopAttempt } from "../lib/scheduler-core"
+import {
+  awaitVerification,
+  clearTaskAskPending,
+  clearTaskMcpPending,
+  completeAttempt,
+  markTaskAskPending,
+  markTaskMcpPending,
+  markWatchdogExpired,
+  recordRouteUsage,
+  recordTaskActivity,
+  stopAttempt,
+} from "../lib/scheduler-core"
+import { evaluateSchedulerWatchdogs } from "../lib/watchdog"
 import {
   readWorkerRegistry,
   withWorkerRegistryLock,
   writeWorkerRegistry,
 } from "../lib/worker-registry-store"
 import { updateScheduler } from "../lib/scheduler-store"
+import { recoverInterruptedWorktrees } from "../lib/worktree-manager"
 
 type Loose = Record<string, any>
 const ID = "worker-registry"
@@ -43,6 +56,16 @@ export default Plugin.define({
     const root = typeof ctx?.location?.directory === "string" ? ctx.location.directory : process.cwd()
     const stateDir = join(root, ".opencode", "state")
     if (!existsSync(stateDir)) return
+    // Phase 9B: reconcile interrupted worktree create/integrate/remove records
+    // before the event loop starts; never deletes dirty user work.
+    try {
+      const recovered = await recoverInterruptedWorktrees(root)
+      if (recovered.recovered.length) {
+        console.info("[worker-registry] recovered interrupted worktrees:", recovered.recovered.map((entry) => entry.assignment_id + ":" + entry.from_phase + "->" + entry.to_phase).join(", "))
+      }
+    } catch (error) {
+      console.warn("[worker-registry] worktree recovery skipped:", error instanceof Error ? error.message : String(error))
+    }
     if (typeof ctx?.event?.subscribe !== "function") {
       console.warn("[worker-registry] event stream unavailable; plugin disabled")
       return
@@ -119,7 +142,10 @@ export default Plugin.define({
             if (task.status !== "running" || !task.active_attempt?.session_id) continue
             const assignment = registry.assignments.find((entry) => entry.assignment_id === task.task_id)
             if (!assignment) continue
-            if (assignment.status === "ready_for_verification" || assignment.status === "completed") {
+            if (assignment.status === "ready_for_verification") {
+              // Worker slot is released, but dependents stay gated until independent PASS.
+              awaitVerification(state, task.task_id, task.active_attempt.lease_epoch, now)
+            } else if (assignment.status === "completed") {
               completeAttempt(state, task.task_id, task.active_attempt.lease_epoch, now)
             } else if (assignment.status === "blocked" || assignment.status === "abandoned") {
               stopAttempt(state, task.task_id, task.active_attempt.lease_epoch, assignment.status === "blocked" ? "blocked" : "abandoned", "assignment " + assignment.status, now)
@@ -159,6 +185,61 @@ export default Plugin.define({
 
     await persistNow()
 
+    const schedulerFile = join(stateDir, "scheduler.json")
+    const schedulerSessionEvent = async (type: string, data: Record<string, any>) => {
+      if (!existsSync(schedulerFile)) return
+      const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
+      if (!sessionID) return
+      try {
+        await updateScheduler(schedulerFile, (state) => {
+          const task = state.tasks.find((entry) => entry.status === "running" && entry.active_attempt?.session_id === sessionID)
+          if (!task?.active_attempt) return state
+          const epoch = task.active_attempt.lease_epoch
+          const at = new Date().toISOString()
+          if (type === "permission.asked") {
+            markTaskAskPending(state, task.task_id, epoch, at)
+          } else if (type === "permission.replied") {
+            clearTaskAskPending(state, task.task_id, epoch, at)
+          } else if (type === "mcp.status.changed" || type === "experimental.mcp.event") {
+            // In-flight MCP activity is provisional until a subsequent tool/step event.
+            markTaskMcpPending(state, task.task_id, epoch, at)
+          } else if (["session.tool.success", "session.tool.failed", "session.tool.called", "session.step.started"].includes(type)) {
+            recordTaskActivity(state, task.task_id, epoch, at)
+            clearTaskMcpPending(state, task.task_id, epoch, at)
+          } else if (type === "session.step.ended") {
+            recordTaskActivity(state, task.task_id, epoch, at)
+            const tokens = data.tokens && typeof data.tokens === "object" ? data.tokens : {}
+            const totalTokens = (Number(tokens.input) || 0) + (Number(tokens.output) || 0) + (Number(tokens.reasoning) || 0)
+            const model = data.model && typeof data.model === "object" ? data.model : null
+            const routeId = model?.providerID && (model?.id || model?.modelID)
+              ? `${model.providerID}:${model.id ?? model.modelID}`
+              : null
+            if (routeId && totalTokens > 0) recordRouteUsage(state, routeId, totalTokens, at)
+          } else if (["session.text.ended", "session.inbox.delivered"].includes(type)) {
+            recordTaskActivity(state, task.task_id, epoch, at)
+          }
+          return state
+        })
+      } catch (error) {
+        console.warn("[worker-registry] scheduler watchdog event update failed:", error instanceof Error ? error.message : String(error))
+      }
+    }
+    const watchdog = setInterval(() => {
+      if (closed || !existsSync(schedulerFile)) return
+      void updateScheduler(schedulerFile, (state) => {
+        for (const expired of evaluateSchedulerWatchdogs(state, new Date().toISOString())) {
+          const task = state.tasks.find((entry) => entry.task_id === expired.task_id)
+          if (!task?.active_attempt || task.active_attempt.lease_epoch !== expired.lease_epoch) continue
+          if (!expired.timeout_kind || !expired.detail) continue
+          markWatchdogExpired(state, expired.task_id, expired.lease_epoch, expired.timeout_kind, expired.detail, new Date().toISOString())
+        }
+        return state
+      }).catch((error) => {
+        console.warn("[worker-registry] watchdog evaluation failed:", error instanceof Error ? error.message : String(error))
+      })
+    }, 15_000)
+    watchdog.unref?.()
+
     const controller = new AbortController()
     void (async () => {
       try {
@@ -174,13 +255,58 @@ export default Plugin.define({
             "session.execution.failed",
             "session.execution.interrupted",
             "session.deleted",
+            "session.tool.called",
+            "session.tool.success",
+            "session.tool.failed",
+            "permission.asked",
+            "permission.replied",
+            "mcp.status.changed",
+            "experimental.mcp.event",
+            "session.inbox.delivered",
           ].includes(type)) continue
           const data = event?.data ?? {}
-          const disk = await readWorkerRegistry(file, true)
-          registry = mergeWorkerRegistries(disk, registry)
-          const slice = type === "session.step.started" ? readActiveSlice(root) : null
-          registry = applyWorkerEvent(registry, { type, data }, slice)
-          persist()
+          const eventNow = new Date().toISOString()
+          if ([
+            "session.step.started",
+            "session.text.ended",
+            "session.step.ended",
+            "session.idle",
+            "session.execution.succeeded",
+            "session.execution.failed",
+            "session.execution.interrupted",
+            "session.deleted",
+          ].includes(type)) {
+            const disk = await readWorkerRegistry(file, true)
+            registry = mergeWorkerRegistries(disk, registry, eventNow)
+            const slice = type === "session.step.started" ? readActiveSlice(root) : null
+            registry = applyWorkerEvent(registry, { type, data }, slice, eventNow)
+            persist()
+          }
+          await schedulerSessionEvent(type, data)
+          if (["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.deleted"].includes(type) && existsSync(schedulerFile)) {
+            const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
+            if (sessionID) {
+              try {
+                await updateScheduler(schedulerFile, (state) => {
+                  for (const task of state.tasks) {
+                    if (task.status !== "running" || task.active_attempt?.session_id !== sessionID) continue
+                    const assignment = registry.assignments.find((entry) => entry.assignment_id === task.task_id)
+                    if (!assignment) continue
+                    if (assignment.status === "ready_for_verification") {
+                      awaitVerification(state, task.task_id, task.active_attempt.lease_epoch, eventNow)
+                    } else if (assignment.status === "completed") {
+                      completeAttempt(state, task.task_id, task.active_attempt.lease_epoch, eventNow)
+                    } else if (assignment.status === "blocked" || assignment.status === "abandoned") {
+                      stopAttempt(state, task.task_id, task.active_attempt.lease_epoch, assignment.status, "assignment " + assignment.status, eventNow)
+                    }
+                  }
+                  return state
+                })
+              } catch (error) {
+                console.warn("[worker-registry] scheduler terminal sync failed:", error instanceof Error ? error.message : String(error))
+              }
+            }
+          }
         }
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -193,6 +319,7 @@ export default Plugin.define({
     return async () => {
       closed = true
       controller.abort()
+      clearInterval(watchdog)
       if (timer) clearTimeout(timer)
       await writeQueue
       await persistNow()

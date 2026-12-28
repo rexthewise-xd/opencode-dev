@@ -1,4 +1,4 @@
-import { getAgentCapability, scopedFilesForAgent } from "./agent-capabilities"
+import { getAgentCapability, pathDenialForAgent, scopedFilesForAgent } from "./agent-capabilities"
 
 export type WorkerStatus = "active" | "idle" | "failed" | "interrupted" | "stale" | "unknown" | "deleted"
 export type AssignmentStatus = "ready" | "dispatching" | "dispatched" | "claimed" | "ready_for_verification" | "blocked" | "completed" | "abandoned"
@@ -44,9 +44,13 @@ export interface WorkPackageRecord {
   expected_outputs: string[]
   acceptance_criteria: string[]
   verification_agent: string
+  depends_on?: string[]
+  max_attempts?: number
+  attempts?: number
   status: AssignmentStatus
   dispatch_nonce?: string | null
   dispatch_session_id?: string | null
+  dispatch_parent_session_id?: string | null
   dispatch_ambiguous_reason?: string | null
   claimed_session_id: string | null
   worker_result?: WorkPackageResult | null
@@ -69,6 +73,8 @@ export interface NewWorkPackage {
   expected_outputs: string[]
   acceptance_criteria: string[]
   verification_agent: string
+  depends_on?: string[]
+  max_attempts?: number
 }
 
 export interface WorkerConflict {
@@ -173,6 +179,22 @@ export function mergeWorkerRegistries(a: WorkerRegistry, b: WorkerRegistry, now 
   }
   const assignments = trimAssignments([...mergedAssignments.values()])
 
+  // Never let an in-flight session.step.started (owned_files=[]) overwrite
+  // an already-claimed assignment's owned_files during a concurrent claim.
+  const claimedBySession = new Map<string, WorkPackageRecord>()
+  for (const assignment of assignments) {
+    if (assignment.status === "claimed" && assignment.claimed_session_id) {
+      claimedBySession.set(assignment.claimed_session_id, assignment)
+    }
+  }
+  for (let i = 0; i < workers.length; i++) {
+    const w = workers[i]
+    const claimed = claimedBySession.get(w.session_id)
+    if (claimed && w.status === "active" && w.owned_files.length === 0) {
+      workers[i] = { ...w, assignment_id: claimed.assignment_id, owned_files: [...claimed.writable_paths] }
+    }
+  }
+
   const registry: WorkerRegistry = {
     version: 3,
     updated_at: [a.updated_at, b.updated_at, now].sort().at(-1) ?? now,
@@ -237,8 +259,13 @@ export function registerWorkPackage(
     expected_outputs: [...input.expected_outputs],
     acceptance_criteria: [...input.acceptance_criteria],
     verification_agent: String(input.verification_agent ?? "").trim().toLowerCase(),
+    depends_on: [...new Set((input.depends_on ?? []).map((value) => String(value ?? "").trim()).filter(Boolean))],
+    max_attempts: Number.isInteger(input.max_attempts) && (input.max_attempts ?? 0) >= 1 && (input.max_attempts ?? 0) <= 10
+      ? Number(input.max_attempts) : 3,
+    attempts: 0,
     status: "ready",
     dispatch_session_id: null,
+    dispatch_parent_session_id: null,
     claimed_session_id: null,
     worker_result: null,
     verification_outcome: null,
@@ -342,7 +369,7 @@ export function markWorkPackageDispatchAmbiguous(
  */
 export function commitWorkPackageDispatch(
   current: WorkerRegistry,
-  input: { assignmentID: string; dispatchNonce: string; sessionID: string; agent: string },
+  input: { assignmentID: string; dispatchNonce: string; sessionID: string; agent: string; parentSessionID?: string | null },
   now = new Date().toISOString(),
 ): WorkerRegistry {
   const assignment = current.assignments.find((entry) => entry.assignment_id === input.assignmentID)
@@ -358,7 +385,14 @@ export function commitWorkPackageDispatch(
     throw new Error("child session " + sessionID + " is already linked to another work package")
   }
   const assignments = current.assignments.map((entry) => entry.assignment_id === input.assignmentID
-    ? { ...entry, status: "dispatched" as AssignmentStatus, dispatch_session_id: sessionID, dispatch_ambiguous_reason: null, updated_at: now }
+    ? {
+        ...entry,
+        status: "dispatched" as AssignmentStatus,
+        dispatch_session_id: sessionID,
+        dispatch_parent_session_id: input.parentSessionID ?? entry.dispatch_parent_session_id ?? null,
+        dispatch_ambiguous_reason: null,
+        updated_at: now,
+      }
     : entry)
   return { ...current, version: 3, updated_at: now, assignments }
 }
@@ -653,6 +687,116 @@ export function abandonWorkPackage(
   return { ...current, version: 3, updated_at: now, assignments }
 }
 
+function assertSafelyStoppedForControl(current: WorkerRegistry, assignment: WorkPackageRecord, action: string): void {
+  if (assignment.dispatch_ambiguous_reason) {
+    throw new Error("cannot " + action + " assignment '" + assignment.assignment_id + "' with ambiguous dispatch outcome until operator reconciles it")
+  }
+  const workerSessionID = assignment.claimed_session_id ?? assignment.dispatch_session_id ?? null
+  if (!workerSessionID) return
+  const worker = current.workers.find((entry) => entry.session_id === workerSessionID)
+  const safelyStopped = worker && ["idle", "failed", "interrupted", "deleted"].includes(worker.status)
+  if (!safelyStopped || worker?.status === "active") {
+    throw new Error("cannot " + action + " assignment '" + assignment.assignment_id + "' while its worker session is active or unknown; reconcile to idle/terminal first")
+  }
+}
+
+export function retryWorkPackage(
+  current: WorkerRegistry,
+  input: { assignmentID: string; actor: string; reason: string },
+  now = new Date().toISOString(),
+): WorkerRegistry {
+  const assignment = current.assignments.find((entry) => entry.assignment_id === input.assignmentID)
+  if (!assignment) throw new Error("cannot retry unknown assignment '" + input.assignmentID + "'")
+  if (assignment.status !== "blocked") {
+    throw new Error("only blocked assignments may be retried (status=" + assignment.status + ")")
+  }
+  const actor = String(input.actor ?? "").trim().toLowerCase()
+  if (!getAgentCapability(actor)?.mayDelegate) {
+    throw new Error("only Root or Orchestrator may retry a work package")
+  }
+  const reason = String(input.reason ?? "").trim()
+  if (!reason || reason.length > 1_000) throw new Error("retry reason is required and must be <=1000 characters")
+  assertSafelyStoppedForControl(current, assignment, "retry")
+
+  const maxAttempts = Number.isInteger(assignment.max_attempts) ? Number(assignment.max_attempts) : 3
+  const attempts = Number.isInteger(assignment.attempts) ? Number(assignment.attempts) : 0
+  if (attempts >= maxAttempts) {
+    throw new Error("RETRY_LIMIT_EXCEEDED: assignment '" + input.assignmentID + "' reached max_attempts=" + maxAttempts)
+  }
+  const assignments = current.assignments.map((entry) => entry.assignment_id === input.assignmentID
+    ? {
+        ...entry,
+        status: "ready" as AssignmentStatus,
+        attempts: attempts + 1,
+        dispatch_nonce: null,
+        dispatch_session_id: null,
+        claimed_session_id: null,
+        verification_outcome: null,
+        verification_evidence: [],
+        verified_by: null,
+        verified_at: null,
+        close_reason: "retry: " + reason,
+        updated_at: now,
+      }
+    : entry)
+  return { ...current, version: 3, updated_at: now, assignments, workers: current.workers, conflicts: current.conflicts }
+}
+
+export function reassignWorkPackage(
+  current: WorkerRegistry,
+  input: { assignmentID: string; actor: string; targetAgent: string; verificationAgent?: string; reason: string },
+  now = new Date().toISOString(),
+): WorkerRegistry {
+  const assignment = current.assignments.find((entry) => entry.assignment_id === input.assignmentID)
+  if (!assignment) throw new Error("cannot reassign unknown assignment '" + input.assignmentID + "'")
+  if (assignment.status !== "ready" && assignment.status !== "blocked") {
+    throw new Error("only ready or blocked assignments may be reassigned (status=" + assignment.status + ")")
+  }
+  const actor = String(input.actor ?? "").trim().toLowerCase()
+  if (!getAgentCapability(actor)?.mayDelegate) {
+    throw new Error("only Root or Orchestrator may reassign a work package")
+  }
+  const targetAgent = String(input.targetAgent ?? "").trim().toLowerCase()
+  const cap = getAgentCapability(targetAgent)
+  if (!cap || !cap.sliceScopes.length) {
+    throw new Error("target agent '" + targetAgent + "' is not a registered slice-writing agent")
+  }
+  for (const path of assignment.writable_paths) {
+    const denial = pathDenialForAgent(targetAgent, path)
+    if (denial) {
+      throw new Error("path '" + path + "' is denied for reassigned agent '" + targetAgent + "' (" + denial + ")")
+    }
+  }
+  const verificationAgent = input.verificationAgent
+    ? String(input.verificationAgent).trim().toLowerCase()
+    : assignment.verification_agent
+  if (!getAgentCapability(verificationAgent)?.canVerify) {
+    throw new Error("verification agent '" + verificationAgent + "' is not declared as a verifier or reviewer")
+  }
+  const reason = String(input.reason ?? "").trim()
+  if (!reason || reason.length > 1_000) throw new Error("reassign reason is required and must be <=1000 characters")
+  assertSafelyStoppedForControl(current, assignment, "reassign")
+
+  const assignments = current.assignments.map((entry) => entry.assignment_id === input.assignmentID
+    ? {
+        ...entry,
+        target_agent: targetAgent,
+        verification_agent: verificationAgent,
+        status: "ready" as AssignmentStatus,
+        dispatch_nonce: null,
+        dispatch_session_id: null,
+        claimed_session_id: null,
+        verification_outcome: null,
+        verification_evidence: [],
+        verified_by: null,
+        verified_at: null,
+        close_reason: "reassigned: " + reason,
+        updated_at: now,
+      }
+    : entry)
+  return { ...current, version: 3, updated_at: now, assignments }
+}
+
 export function applyWorkerEvent(
   current: WorkerRegistry,
   event: { type?: string; data?: Record<string, any> },
@@ -848,6 +992,41 @@ export function reconcileWorker(
   }
 }
 
+export const DEFAULT_MAX_COORDINATOR_CHILDREN = 24
+export const DEFAULT_MAX_COORDINATOR_DEPTH = 3
+
+export function coordinatorSessionLineage(
+  registry: WorkerRegistry,
+  sessionID: string,
+  limits: { maxChildren?: number; maxDepth?: number } = {},
+): { child_count: number; depth: number; max_children: number; max_depth: number; rotation_required: boolean; reason: string | null } {
+  const maxChildren = limits.maxChildren ?? DEFAULT_MAX_COORDINATOR_CHILDREN
+  const maxDepth = limits.maxDepth ?? DEFAULT_MAX_COORDINATOR_DEPTH
+  const childCount = registry.assignments.filter((a) => a.dispatch_parent_session_id === sessionID).length
+  const workerBySession = new Map(registry.workers.map((w) => [w.session_id, w]))
+  let depth = 0
+  let cursor: string | null = sessionID
+  const seen = new Set<string>()
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor)
+    const parent = workerBySession.get(cursor)?.parent_id ?? null
+    if (!parent) break
+    depth += 1
+    cursor = parent
+  }
+  const reasons: string[] = []
+  if (childCount >= maxChildren) reasons.push(`child_count ${childCount} >= max ${maxChildren}`)
+  if (depth >= maxDepth) reasons.push(`depth ${depth} >= max ${maxDepth}`)
+  return {
+    child_count: childCount,
+    depth,
+    max_children: maxChildren,
+    max_depth: maxDepth,
+    rotation_required: reasons.length > 0,
+    reason: reasons.length ? reasons.join("; ") : null,
+  }
+}
+
 export function normalizeWorkerRegistry(value: unknown, now = new Date().toISOString()): WorkerRegistry {
   if (!value || typeof value !== "object") return emptyWorkerRegistry(now)
   const source = value as Record<string, any>
@@ -882,6 +1061,9 @@ export function normalizeWorkerRegistry(value: unknown, now = new Date().toISOSt
     ).map((assignment: any) => ({
       ...assignment,
       dispatch_session_id: typeof assignment.dispatch_session_id === "string" ? assignment.dispatch_session_id : null,
+      depends_on: Array.isArray(assignment.depends_on) ? assignment.depends_on.filter((id: any) => typeof id === "string") : [],
+      attempts: Number.isInteger(assignment.attempts) ? assignment.attempts : 0,
+      max_attempts: Number.isInteger(assignment.max_attempts) ? assignment.max_attempts : 3,
     })) as WorkPackageRecord[])
 
   const registry: WorkerRegistry = {

@@ -3,11 +3,15 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import {
   AGENT_CAPABILITIES,
+  capabilitiesForAgent,
+  compileRoleSessionPermissions,
+  createRoleInstance,
   describeAgentCapability,
   getAgentCapability,
   pathDenialForAgent,
   protectedMetadataClass,
   scopedFilesForAgent,
+  selectProfilesForCapabilities,
 } from "../../lib/agent-capabilities"
 
 const agentsDir = join(import.meta.dir, "../../agents")
@@ -106,4 +110,66 @@ test("protected metadata is hard-denied for every agent, including root", () => 
   }
   expect(protectedMetadataClass("src/lib.rs")).toBeNull()
   expect(protectedMetadataClass("docs/orchestration/plan.md")).toBeNull()
+})
+
+test("two temporary role instances using the same reusable profile stay isolated to their own writable paths", () => {
+  const roleA = createRoleInstance({
+    role_instance_id: "assign-a:epoch-1",
+    assignment_id: "assign-a",
+    profile_name: "coder",
+    capabilities: ["read_workspace", "edit_assigned_files"],
+    writable_paths: ["src/a.rs"],
+    lease_epoch: 1,
+  })
+  const roleB = createRoleInstance({
+    role_instance_id: "assign-b:epoch-2",
+    assignment_id: "assign-b",
+    profile_name: "coder",
+    capabilities: ["read_workspace", "edit_assigned_files"],
+    writable_paths: ["src/b.rs"],
+    lease_epoch: 2,
+  })
+  const permsA = compileRoleSessionPermissions(roleA)
+  const permsB = compileRoleSessionPermissions(roleB)
+
+  expect(permsA[0]).toEqual({ action: "*", resource: "*", effect: "deny" })
+  expect(permsA).toContainEqual({ action: "subagent", resource: "*", effect: "deny" })
+  expect(permsA).toContainEqual({ action: "execute", resource: "*", effect: "deny" })
+  expect(permsA).toContainEqual({ action: "session.move", resource: "*", effect: "deny" })
+  expect(permsA).toContainEqual({ action: "edit", resource: "src/a.rs", effect: "allow" })
+  expect(permsA).not.toContainEqual({ action: "edit", resource: "src/b.rs", effect: "allow" })
+  expect(permsB).toContainEqual({ action: "edit", resource: "src/b.rs", effect: "allow" })
+  expect(permsB).not.toContainEqual({ action: "edit", resource: "src/a.rs", effect: "allow" })
+})
+
+test("role instances fail closed on incompatible capabilities, unregistered profiles, or denied paths", () => {
+  expect(() => createRoleInstance({
+    role_instance_id: "bad-1",
+    assignment_id: "bad-1",
+    profile_name: "explorer",
+    capabilities: ["edit_assigned_files"],
+    writable_paths: ["src/a.rs"],
+    lease_epoch: 1,
+  })).toThrow("BLOCKED:")
+  expect(() => createRoleInstance({
+    role_instance_id: "bad-2",
+    assignment_id: "bad-2",
+    profile_name: "unknown-agent",
+    writable_paths: [],
+    lease_epoch: 1,
+  })).toThrow("BLOCKED:")
+  expect(() => createRoleInstance({
+    role_instance_id: "bad-3",
+    assignment_id: "bad-3",
+    profile_name: "coder",
+    writable_paths: ["Cargo.toml"],
+    lease_epoch: 1,
+  })).toThrow("BLOCKED:")
+  expect(capabilitiesForAgent("coder")).toContain("edit_assigned_files")
+})
+
+test("selectProfilesForCapabilities returns least-privilege matching profiles", () => {
+  expect(selectProfilesForCapabilities(["read_workspace", "edit_assigned_files"])).toEqual(["coder"])
+  expect(selectProfilesForCapabilities(["verify_work_packages"])).toEqual(["reviewer", "verifier"])
+  expect(selectProfilesForCapabilities(["delegate_work_packages"], { excludeCoordinators: true })).toEqual([])
 })

@@ -64,8 +64,6 @@ interface Fixture {
   expected: RegExp
   /** Composite fixtures require every part; success = all parts pass. */
   parts?: Array<{ expected: RegExp }>
-  /** Composite fixtures require every part; success = all parts pass. */
-  parts?: Array<{ expected: RegExp }>
 }
 
 // Composite fixtures: four independent exact answers in one response. A single
@@ -127,10 +125,6 @@ const COMPOSITE_FIXTURES: Fixture[] = [
     ],
   },
 ]
-
-const FIXTURES: Fixture[] = option("suite", "easy") === "stress"
-  ? STRESS_FIXTURES
-  : option("suite", "easy") === "composite" ? COMPOSITE_FIXTURES : EASY_FIXTURES
 
 // Fixtures are small, objectively checkable tasks across categories.
 const EASY_FIXTURES: Fixture[] = [

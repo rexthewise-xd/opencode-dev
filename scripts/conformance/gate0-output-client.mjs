@@ -36,7 +36,7 @@ const eventReader = (async () => {
 })
 
 const info = await api.server.info()
-if (info.version !== "2.5.1") throw new Error(`expected OpenCode 2.5.1, received ${info.version}`)
+if (!info.version.startsWith("2.")) throw new Error(`expected OpenCode 2.x, received ${info.version}`)
 await api.location.get({ location: { directory } })
 const slice = { sliceId: "slice-gate0", filesByScope: { assigned_files: ["src/allowed.ts"] } }
 const now = "2026-12-16T00:00:00.000Z"

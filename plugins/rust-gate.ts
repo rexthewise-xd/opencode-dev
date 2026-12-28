@@ -95,6 +95,29 @@ async function assertWorkerClaim(
     throw new Error(`rust-gate: No active reservation for '${relativePath}' in session ${sessionID}. Call harness_claim with the validated assignment ID and exact complete writable_paths; do not work around this denial.`)
   }
 
+  // Phase 2 lease-epoch fencing: if scheduler state exists and has an active
+  // attempt for this assignment, require its session_id and lease_epoch to
+  // match the active attempt (stale sessions cannot mutate).
+  try {
+    const schedulerRaw = await fs.readFile(path.join(root, ".opencode", "state", "scheduler.json"), "utf8")
+    const scheduler = JSON.parse(schedulerRaw)
+    const task = Array.isArray(scheduler?.tasks)
+      ? scheduler.tasks.find((entry: any) => entry.task_id === worker.assignment_id)
+      : undefined
+    if (task) {
+      if (task.status !== "running" || !task.active_attempt
+        || (task.active_attempt.session_id && task.active_attempt.session_id !== sessionID)
+        || task.active_attempt.lease_epoch !== task.lease_epoch) {
+        throw new Error(`rust-gate: STALE_LEASE_EPOCH or inactive scheduler attempt for '${worker.assignment_id}'; refusing write to '${relativePath}'.`)
+      }
+    }
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") {
+      if (err instanceof Error && err.message.startsWith("rust-gate:")) throw err
+      throw new Error(`rust-gate: Scheduler state unreadable for '${worker.assignment_id}'; refusing write to '${relativePath}'.`)
+    }
+  }
+
   const assignment = registry.assignments.find((entry) => entry.assignment_id === worker.assignment_id)
   if (!assignment || assignment.status !== "claimed"
     || assignment.claimed_session_id !== sessionID
@@ -207,6 +230,7 @@ interface SliceState {
   hasActiveSlice: boolean
   sliceId: string | null
   filesByScope: Record<string, string[]>
+  activeCount: number
 }
 async function getActiveSliceState(root: string): Promise<SliceState> {
   const stateDir = path.join(root, ".opencode", "state")
@@ -219,10 +243,10 @@ async function getActiveSliceState(root: string): Promise<SliceState> {
       const state = parseSliceAuthorization(content)
       if (state) active.push(state)
     }
-    if (active.length !== 1) return { hasActiveSlice: false, sliceId: null, filesByScope: {} }
-    return { hasActiveSlice: true, sliceId: active[0].sliceId, filesByScope: active[0].filesByScope }
+    if (active.length !== 1) return { hasActiveSlice: false, sliceId: null, filesByScope: {}, activeCount: active.length }
+    return { hasActiveSlice: true, sliceId: active[0].sliceId, filesByScope: active[0].filesByScope, activeCount: active.length }
   } catch {
-    return { hasActiveSlice: false, sliceId: null, filesByScope: {} }
+    return { hasActiveSlice: false, sliceId: null, filesByScope: {}, activeCount: -1 }
   }
 }
 async function canonicalTarget(root: string, raw: string): Promise<string> {
@@ -532,7 +556,10 @@ export default Plugin.define({
 
         const state = await getActiveSliceState(root)
         if (!state.hasActiveSlice || !state.sliceId) {
-          throw new Error("rust-gate: " + agent + " cannot edit without exactly one active, valid slice.")
+          const detail = state.activeCount < 0
+            ? "state directory unreadable"
+            : "found " + state.activeCount + " active slice files"
+          throw new Error("rust-gate: " + agent + " cannot edit without exactly one active, valid slice (" + detail + ").")
         }
         const allowedFiles = scopedFilesForAgent(agent, state.filesByScope)
         if (!allowedFiles.length) {

@@ -16,7 +16,7 @@
  */
 import { readFile, stat } from "node:fs/promises"
 import { join } from "node:path"
-import type { ModelCapability, ModelRegistration, ModelVariant, Provenance } from "./model-eligibility"
+import type { ModelCapability, ModelRegistration, ModelRegistry, ModelVariant, Provenance } from "./model-eligibility"
 
 const MAX_BYTES = 1024 * 1024
 const VARIANTS = new Set<ModelVariant>(["summary", "title", "compaction", "chat", "coding", "reasoning", "embedding"])
@@ -221,4 +221,18 @@ export function toModelRegistration(provider: ProviderEntry, model: ProviderMode
     },
     cost_usd_per_1m_tokens: model.pricing?.input_usd_per_million ?? null,
   }
+}
+
+/** Build a Phase 4A ModelRegistry from a validated providers.json document. */
+export function buildModelRegistry(
+  registry: ProvidersRegistry,
+  hiddenSmallModel: ModelRegistration | null = null,
+): ModelRegistry {
+  const models: ModelRegistration[] = []
+  for (const provider of registry.providers) {
+    for (const model of provider.models) {
+      models.push(toModelRegistration(provider, model))
+    }
+  }
+  return { version: 1, models, hidden_small_model: hiddenSmallModel }
 }

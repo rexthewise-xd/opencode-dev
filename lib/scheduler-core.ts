@@ -19,7 +19,7 @@
  */
 
 export type SchedulerRole = "worker" | "verifier" | "coordinator" | "recovery"
-export type SchedulerTaskStatus = "pending" | "ready" | "running" | "completed" | "blocked" | "abandoned"
+export type SchedulerTaskStatus = "pending" | "ready" | "running" | "awaiting_verification" | "completed" | "blocked" | "abandoned"
 
 export interface SchedulerTaskSpec {
   task_id: string
@@ -27,12 +27,22 @@ export interface SchedulerTaskSpec {
   role: SchedulerRole
   slots: number
   priority: number
+  max_attempts?: number
 }
 
 export interface ActiveAttempt {
   attempt: number
   lease_epoch: number
   session_id: string | null
+  started_at: string | null
+  last_activity_at: string | null
+  pending_ask_at: string | null
+  pending_mcp_at: string | null
+  watchdog_expired_at: string | null
+  watchdog_expired_kind: "ask_inactivity" | "mcp_inactivity" | "wall_clock" | "inactivity" | null
+  stop_requested_at?: string | null
+  stop_disposition?: "blocked" | "abandoned" | null
+  stop_reason?: string | null
 }
 
 export interface SchedulerTask extends SchedulerTaskSpec {
@@ -40,17 +50,31 @@ export interface SchedulerTask extends SchedulerTaskSpec {
   sequence: number
   active_attempt: ActiveAttempt | null
   lease_epoch: number
+  attempts: number
+  max_attempts: number
   reason: string | null
+}
+
+export interface RouteCapacityLimit {
+  rpm?: number | null
+  tpm?: number | null
+}
+
+export interface RouteCapacitySample {
+  route_id: string
+  at: string
+  tokens: number
 }
 
 export interface SchedulerCapacity {
   total_slots: number
   reserved: Record<Exclude<SchedulerRole, "worker">, number>
+  route_limits?: Record<string, RouteCapacityLimit>
 }
 
 export interface SchedulerDecision {
   at: string
-  kind: "admit" | "schedule" | "start" | "complete" | "block" | "abandon" | "stale-rejected"
+  kind: "admit" | "schedule" | "start" | "complete" | "block" | "abandon" | "stale-rejected" | "pause" | "resume" | "requeue"
   task_id: string | null
   detail: string
 }
@@ -58,14 +82,21 @@ export interface SchedulerDecision {
 export interface SchedulerState {
   version: 1
   capacity: SchedulerCapacity
+  /** Phase 12 guarded control: refuses new admissions without touching live sessions. */
+  admission_paused: boolean
   tasks: SchedulerTask[]
   decisions: SchedulerDecision[]
+  /** Rolling 60s route request/token samples for Phase 3/4A RPM/TPM admission. */
+  route_samples?: RouteCapacitySample[]
   next_sequence: number
 }
 
 const MAX_TASKS = 512
 const MAX_DECISIONS = 256
+const DEFAULT_MAX_ATTEMPTS = 3
+const MAX_ATTEMPTS_CAP = 10
 const ROLES = new Set<SchedulerRole>(["worker", "verifier", "coordinator", "recovery"])
+const TASK_STATUSES = new Set<SchedulerTaskStatus>(["pending", "ready", "running", "awaiting_verification", "completed", "blocked", "abandoned"])
 
 export function emptyScheduler(
   capacity: SchedulerCapacity = { total_slots: 4, reserved: { coordinator: 0, verifier: 1, recovery: 1 } },
@@ -80,11 +111,75 @@ export function emptyScheduler(
   if (reservedTotal >= capacity.total_slots) throw new Error("reserved slots must leave at least one worker slot")
   return {
     version: 1,
-    capacity: { total_slots: capacity.total_slots, reserved: { ...capacity.reserved } },
+    capacity: {
+      total_slots: capacity.total_slots,
+      reserved: { ...capacity.reserved },
+      ...(capacity.route_limits ? { route_limits: { ...capacity.route_limits } } : {}),
+    },
+    admission_paused: false,
     tasks: [],
     decisions: [{ at: now, kind: "admit", task_id: null, detail: "scheduler initialized with " + capacity.total_slots + " slots" }],
+    route_samples: [],
     next_sequence: 1,
   }
+}
+
+const ROUTE_WINDOW_MS = 60_000
+const MAX_ROUTE_SAMPLES = 512
+
+export function pruneRouteSamples(state: SchedulerState, now = new Date().toISOString()): RouteCapacitySample[] {
+  const cutoff = Date.parse(now) - ROUTE_WINDOW_MS
+  const samples = (state.route_samples ?? []).filter((s) => {
+    const ts = Date.parse(s.at)
+    return Number.isFinite(ts) && ts >= cutoff
+  })
+  state.route_samples = samples.slice(-MAX_ROUTE_SAMPLES)
+  return state.route_samples
+}
+
+export function recordRouteUsage(state: SchedulerState, routeId: string, tokens = 0, now = new Date().toISOString()): void {
+  const samples = pruneRouteSamples(state, now)
+  samples.push({ route_id: routeId, at: now, tokens: Math.max(0, Math.floor(tokens)) })
+  state.route_samples = samples.slice(-MAX_ROUTE_SAMPLES)
+}
+
+export function routeCapacityPressure(
+  state: SchedulerState,
+  now = new Date().toISOString(),
+): Record<string, { rpm_used: number; rpm_limit: number | null; tpm_used: number; tpm_limit: number | null; pressure: number | null }> {
+  const samples = pruneRouteSamples(state, now)
+  const limits = state.capacity.route_limits ?? {}
+  const routes = new Set<string>([...Object.keys(limits), ...samples.map((s) => s.route_id)])
+  const result: Record<string, { rpm_used: number; rpm_limit: number | null; tpm_used: number; tpm_limit: number | null; pressure: number | null }> = {}
+  for (const route of routes) {
+    const routeSamples = samples.filter((s) => s.route_id === route)
+    const rpmUsed = routeSamples.length
+    const tpmUsed = routeSamples.reduce((acc, s) => acc + s.tokens, 0)
+    const limit = limits[route]
+    const rpmLimit = typeof limit?.rpm === "number" && limit.rpm > 0 ? limit.rpm : null
+    const tpmLimit = typeof limit?.tpm === "number" && limit.tpm > 0 ? limit.tpm : null
+    const ratios: number[] = []
+    if (rpmLimit !== null) ratios.push(rpmUsed / rpmLimit)
+    if (tpmLimit !== null) ratios.push(tpmUsed / tpmLimit)
+    result[route] = {
+      rpm_used: rpmUsed,
+      rpm_limit: rpmLimit,
+      tpm_used: tpmUsed,
+      tpm_limit: tpmLimit,
+      pressure: ratios.length ? Math.max(...ratios) : null,
+    }
+  }
+  return result
+}
+
+export function canAdmitRouteCapacity(state: SchedulerState, routeId: string, estimatedTokens = 0, now = new Date().toISOString()): boolean {
+  const limit = state.capacity.route_limits?.[routeId]
+  if (!limit) return true
+  const entry = routeCapacityPressure(state, now)[routeId]
+  if (!entry) return true
+  if (entry.rpm_limit !== null && entry.rpm_used + 1 > entry.rpm_limit) return false
+  if (entry.tpm_limit !== null && entry.tpm_used + Math.max(0, estimatedTokens) > entry.tpm_limit) return false
+  return true
 }
 
 function record(state: SchedulerState, kind: SchedulerDecision["kind"], taskID: string | null, detail: string, now: string): void {
@@ -141,6 +236,9 @@ export function addTasks(state: SchedulerState, specs: SchedulerTaskSpec[], now 
     if (!ROLES.has(spec.role)) throw new Error("unknown role '" + spec.role + "' for task '" + spec.task_id + "'")
     if (!Number.isInteger(spec.slots) || spec.slots < 1) throw new Error("task '" + spec.task_id + "' must request a positive slot count")
     if (!Number.isInteger(spec.priority)) throw new Error("task '" + spec.task_id + "' priority must be an integer")
+    if (spec.max_attempts !== undefined && (!Number.isInteger(spec.max_attempts) || spec.max_attempts < 1 || spec.max_attempts > MAX_ATTEMPTS_CAP)) {
+      throw new Error("task '" + spec.task_id + "' max_attempts must be 1.." + MAX_ATTEMPTS_CAP)
+    }
   }
   // Validate the combined graph, not just the new specs.
   validateDag([...state.tasks, ...specs])
@@ -152,6 +250,8 @@ export function addTasks(state: SchedulerState, specs: SchedulerTaskSpec[], now 
       sequence: state.next_sequence++,
       active_attempt: null,
       lease_epoch: 0,
+      attempts: 0,
+      max_attempts: spec.max_attempts ?? DEFAULT_MAX_ATTEMPTS,
       reason: null,
     })
     record(state, "admit", spec.task_id, "admitted " + spec.role + " with " + spec.slots + " slot(s)", now)
@@ -211,9 +311,22 @@ export function schedule(state: SchedulerState, now = new Date().toISOString()):
   const started: string[] = []
   for (const task of readyQueue(state)) {
     if (!canStart(state, task)) continue
+    if (task.attempts >= task.max_attempts) {
+      task.status = "blocked"
+      task.reason = "RETRY_LIMIT_EXCEEDED: max_attempts=" + task.max_attempts
+      record(state, "block", task.task_id, task.reason, now)
+      propagateFailure(state, task.task_id, "dependency '" + task.task_id + "' is blocked", now)
+      continue
+    }
     task.status = "running"
     task.lease_epoch += 1
-    task.active_attempt = { attempt: task.lease_epoch, lease_epoch: task.lease_epoch, session_id: null }
+    task.attempts += 1
+    task.active_attempt = {
+      attempt: task.lease_epoch, lease_epoch: task.lease_epoch, session_id: null,
+      started_at: now, last_activity_at: now, pending_ask_at: null, pending_mcp_at: null,
+      watchdog_expired_at: null, watchdog_expired_kind: null,
+      stop_requested_at: null, stop_disposition: null, stop_reason: null,
+    }
     started.push(task.task_id)
     record(state, "schedule", task.task_id, "started attempt " + task.lease_epoch + " (" + task.role + ")", now)
   }
@@ -223,6 +336,51 @@ export function schedule(state: SchedulerState, now = new Date().toISOString()):
 export function attachSession(state: SchedulerState, taskID: string, leaseEpoch: number, sessionID: string, now = new Date().toISOString()): void {
   const task = assertLeaseEpoch(state, taskID, leaseEpoch, now)
   task.active_attempt!.session_id = sessionID
+  task.active_attempt!.last_activity_at = now
+}
+
+export function recordTaskActivity(state: SchedulerState, taskID: string, leaseEpoch: number, now = new Date().toISOString()): void {
+  const task = assertLeaseEpoch(state, taskID, leaseEpoch, now)
+  task.active_attempt!.last_activity_at = now
+}
+
+export function markTaskAskPending(state: SchedulerState, taskID: string, leaseEpoch: number, now = new Date().toISOString()): void {
+  const task = assertLeaseEpoch(state, taskID, leaseEpoch, now)
+  task.active_attempt!.pending_ask_at = now
+  task.active_attempt!.last_activity_at = now
+}
+
+export function clearTaskAskPending(state: SchedulerState, taskID: string, leaseEpoch: number, now = new Date().toISOString()): void {
+  const task = assertLeaseEpoch(state, taskID, leaseEpoch, now)
+  task.active_attempt!.pending_ask_at = null
+  task.active_attempt!.last_activity_at = now
+}
+
+export function markTaskMcpPending(state: SchedulerState, taskID: string, leaseEpoch: number, now = new Date().toISOString()): void {
+  const task = assertLeaseEpoch(state, taskID, leaseEpoch, now)
+  task.active_attempt!.pending_mcp_at = now
+  task.active_attempt!.last_activity_at = now
+}
+
+export function clearTaskMcpPending(state: SchedulerState, taskID: string, leaseEpoch: number, now = new Date().toISOString()): void {
+  const task = assertLeaseEpoch(state, taskID, leaseEpoch, now)
+  task.active_attempt!.pending_mcp_at = null
+  task.active_attempt!.last_activity_at = now
+}
+
+export function markWatchdogExpired(
+  state: SchedulerState,
+  taskID: string,
+  leaseEpoch: number,
+  kind: NonNullable<ActiveAttempt["watchdog_expired_kind"]>,
+  detail: string,
+  now = new Date().toISOString(),
+): void {
+  const task = assertLeaseEpoch(state, taskID, leaseEpoch, now)
+  if (task.active_attempt!.watchdog_expired_at) return
+  task.active_attempt!.watchdog_expired_at = now
+  task.active_attempt!.watchdog_expired_kind = kind
+  record(state, "block", taskID, "WATCHDOG_TIMEOUT " + kind + ": " + detail + "; execution slot retained pending reconciliation", now)
 }
 
 /** Admission of one work package into the scheduler, keyed by assignment id. */
@@ -252,10 +410,11 @@ export function completeAssignment(state: SchedulerState, taskID: string, now = 
   completeAttempt(state, taskID, task.active_attempt.lease_epoch, now)
 }
 
-/** Stop the assignment's current attempt and cascade dependents to BLOCKED. */
+/** Stop the assignment's current attempt only if the caller's expected lease epoch matches. */
 export function stopAssignment(
   state: SchedulerState,
   taskID: string,
+  expectedLeaseEpoch: number | null,
   status: "blocked" | "abandoned",
   reason: string,
   now = new Date().toISOString(),
@@ -263,15 +422,230 @@ export function stopAssignment(
   const task = state.tasks.find((entry) => entry.task_id === taskID)
   if (!task) return
   if (task.status === "running" && task.active_attempt) {
-    stopAttempt(state, taskID, task.active_attempt.lease_epoch, status, reason, now)
+    if (expectedLeaseEpoch === null || expectedLeaseEpoch === undefined) {
+      record(state, "stale-rejected", taskID, "STALE_LEASE_EPOCH: missing expected epoch for running task (current " + task.active_attempt.lease_epoch + ")", now)
+      throw new Error("STALE_LEASE_EPOCH: expected lease epoch is required to stop running task '" + taskID + "'")
+    }
+    stopAttempt(state, taskID, expectedLeaseEpoch, status, reason, now)
     return
   }
-  if (task.status === "ready" || task.status === "pending") {
+  if (task.status === "ready" || task.status === "pending" || task.status === "awaiting_verification") {
+    if (expectedLeaseEpoch !== null && expectedLeaseEpoch !== undefined && task.lease_epoch !== expectedLeaseEpoch) {
+      record(state, "stale-rejected", taskID, "STALE_LEASE_EPOCH: presented " + expectedLeaseEpoch + ", current " + task.lease_epoch, now)
+      throw new Error("STALE_LEASE_EPOCH: task '" + taskID + "' lease epoch " + expectedLeaseEpoch + " is no longer current")
+    }
     task.status = status
     task.reason = reason
     record(state, status === "blocked" ? "block" : "abandon", taskID, reason, now)
     if (status === "blocked") propagateFailure(state, taskID, "dependency '" + taskID + "' is blocked", now)
   }
+}
+
+/**
+ * Request a stop for an active attempt without releasing its scheduler slot.
+ * Slot release happens only when a matching terminal event confirms execution
+ * has stopped (or via an explicit epoch-fenced pre-execution release).
+ */
+export function requestStopAttempt(
+  state: SchedulerState,
+  taskID: string,
+  leaseEpoch: number,
+  disposition: "blocked" | "abandoned",
+  reason: string,
+  now = new Date().toISOString(),
+): void {
+  const task = assertLeaseEpoch(state, taskID, leaseEpoch, now)
+  const attempt = task.active_attempt!
+  if (!attempt.stop_requested_at) {
+    attempt.stop_requested_at = now
+    attempt.stop_disposition = disposition
+    attempt.stop_reason = reason
+  } else if (disposition === "abandoned" && attempt.stop_disposition !== "abandoned") {
+    attempt.stop_disposition = "abandoned"
+  }
+  record(state, disposition === "blocked" ? "block" : "abandon", taskID, "STOP_REQUESTED (" + disposition + "): " + reason + "; execution slot retained pending termination confirmation", now)
+  if (disposition === "blocked") propagateFailure(state, taskID, "dependency '" + taskID + "' is blocked", now)
+}
+
+/** Request a stop for an assignment; retains capacity if an active attempt exists. */
+export function requestStopAssignment(
+  state: SchedulerState,
+  taskID: string,
+  expectedLeaseEpoch: number | null,
+  disposition: "blocked" | "abandoned",
+  reason: string,
+  now = new Date().toISOString(),
+): { pending_stop: boolean } {
+  const task = state.tasks.find((entry) => entry.task_id === taskID)
+  if (!task) return { pending_stop: false }
+  if (task.status === "running" && task.active_attempt) {
+    if (expectedLeaseEpoch === null || expectedLeaseEpoch === undefined) {
+      record(state, "stale-rejected", taskID, "STALE_LEASE_EPOCH: missing expected epoch for running task (current " + task.active_attempt.lease_epoch + ")", now)
+      throw new Error("STALE_LEASE_EPOCH: expected lease epoch is required to stop running task '" + taskID + "'")
+    }
+    requestStopAttempt(state, taskID, expectedLeaseEpoch, disposition, reason, now)
+    return { pending_stop: true }
+  }
+  if (task.status === "ready" || task.status === "pending" || task.status === "awaiting_verification") {
+    if (expectedLeaseEpoch !== null && expectedLeaseEpoch !== undefined && task.lease_epoch !== expectedLeaseEpoch) {
+      record(state, "stale-rejected", taskID, "STALE_LEASE_EPOCH: presented " + expectedLeaseEpoch + ", current " + task.lease_epoch, now)
+      throw new Error("STALE_LEASE_EPOCH: task '" + taskID + "' lease epoch " + expectedLeaseEpoch + " is no longer current")
+    }
+    task.status = disposition
+    task.reason = reason
+    record(state, disposition === "blocked" ? "block" : "abandon", taskID, reason, now)
+    if (disposition === "blocked") propagateFailure(state, taskID, "dependency '" + taskID + "' is blocked", now)
+  }
+  return { pending_stop: false }
+}
+
+function failedDependencyReason(state: SchedulerState, task: SchedulerTask): string | null {
+  for (const dep of task.depends_on) {
+    const upstream = state.tasks.find((entry) => entry.task_id === dep)
+    if (!upstream || upstream.status !== "completed") {
+      return "dependency '" + dep + "' is not completed (status=" + (upstream?.status ?? "missing") + ")"
+    }
+  }
+  return null
+}
+
+function finalizeStoppedAttempt(
+  state: SchedulerState,
+  task: SchedulerTask,
+  leaseEpoch: number,
+  disposition: "blocked" | "abandoned",
+  reason: string,
+  now: string,
+): void {
+  task.status = disposition
+  task.reason = reason
+  task.active_attempt = null
+  record(state, disposition === "blocked" ? "block" : "abandon", task.task_id, "attempt " + leaseEpoch + " finalized as " + disposition + ": " + reason + "; execution slot released", now)
+  if (disposition === "blocked") propagateFailure(state, task.task_id, "dependency '" + task.task_id + "' is blocked", now)
+}
+
+/** Release the execution slot for independent verification without unlocking dependents. */
+export function awaitVerification(state: SchedulerState, taskID: string, leaseEpoch: number, now = new Date().toISOString()): void {
+  const task = assertLeaseEpoch(state, taskID, leaseEpoch, now)
+  const attempt = task.active_attempt!
+  if (attempt.stop_requested_at) {
+    finalizeStoppedAttempt(state, task, leaseEpoch, attempt.stop_disposition ?? "blocked", attempt.stop_reason ?? "stop requested before verification", now)
+    return
+  }
+  const depError = failedDependencyReason(state, task)
+  if (depError) {
+    finalizeStoppedAttempt(state, task, leaseEpoch, "blocked", depError, now)
+    return
+  }
+  task.status = "awaiting_verification"
+  task.active_attempt = null
+  record(state, "complete", taskID, "attempt " + leaseEpoch + " released worker slot pending independent verification", now)
+}
+
+/** Settle independent verification: PASS unlocks dependents, FAIL blocks and cascades. */
+export function settleVerification(
+  state: SchedulerState,
+  taskID: string,
+  passed: boolean,
+  reason: string,
+  now = new Date().toISOString(),
+  expectedLeaseEpoch?: number | null,
+): void {
+  const task = state.tasks.find((entry) => entry.task_id === taskID)
+  if (!task || (task.status !== "awaiting_verification" && task.status !== "running")) return
+  if (task.status === "running" && task.active_attempt) {
+    if (expectedLeaseEpoch === null || expectedLeaseEpoch === undefined) {
+      record(state, "stale-rejected", taskID, "STALE_LEASE_EPOCH: missing expected epoch for verification on running task (current " + task.active_attempt.lease_epoch + ")", now)
+      throw new Error("STALE_LEASE_EPOCH: expected lease epoch is required to verify running task '" + taskID + "'")
+    }
+    assertLeaseEpoch(state, taskID, expectedLeaseEpoch, now)
+    if (task.active_attempt.stop_requested_at) {
+      finalizeStoppedAttempt(state, task, expectedLeaseEpoch, task.active_attempt.stop_disposition ?? "blocked", task.active_attempt.stop_reason ?? reason, now)
+      return
+    }
+    if (passed) {
+      const depError = failedDependencyReason(state, task)
+      if (depError) {
+        finalizeStoppedAttempt(state, task, expectedLeaseEpoch, "blocked", depError, now)
+        return
+      }
+    }
+  } else if (expectedLeaseEpoch !== null && expectedLeaseEpoch !== undefined && task.lease_epoch !== expectedLeaseEpoch) {
+    record(state, "stale-rejected", taskID, "STALE_LEASE_EPOCH: presented " + expectedLeaseEpoch + ", current " + task.lease_epoch, now)
+    throw new Error("STALE_LEASE_EPOCH: verification for '" + taskID + "' with lease epoch " + expectedLeaseEpoch + " is no longer current")
+  }
+  if (passed) {
+    const depError = failedDependencyReason(state, task)
+    if (depError) {
+      task.status = "blocked"
+      task.active_attempt = null
+      task.reason = depError
+      record(state, "block", taskID, depError, now)
+      propagateFailure(state, taskID, "dependency '" + taskID + "' is blocked", now)
+      return
+    }
+    task.status = "completed"
+    task.active_attempt = null
+    task.reason = reason
+    record(state, "complete", taskID, reason, now)
+    refreshReady(state)
+    return
+  }
+  task.status = "blocked"
+  task.active_attempt = null
+  task.reason = reason
+  record(state, "block", taskID, reason, now)
+  propagateFailure(state, taskID, "dependency '" + taskID + "' is blocked", now)
+}
+
+/** Phase 12 guarded admission control: pause or resume new admissions only. */
+export function pauseAdmission(state: SchedulerState, paused: boolean, now = new Date().toISOString()): SchedulerState {
+  if (state.admission_paused === paused) return state
+  state.admission_paused = paused
+  record(state, paused ? "pause" : "resume", null, paused ? "admission paused by guarded control" : "admission resumed by guarded control", now)
+  return state
+}
+
+/**
+ * Requeue a blocked task back to ready (Phase 12 retry/reassign). Preserves
+ * monotonic `lease_epoch` so prior attempts remain fenced (`STALE_LEASE_EPOCH`).
+ */
+export function assertRequeueAllowed(state: SchedulerState, taskID: string): void {
+  const task = state.tasks.find((entry) => entry.task_id === taskID)
+  if (!task) throw new Error("cannot requeue unknown task '" + taskID + "'")
+  if (task.status !== "blocked") {
+    throw new Error("cannot requeue task '" + taskID + "' in status=" + task.status)
+  }
+  if (task.attempts >= task.max_attempts) {
+    throw new Error("RETRY_LIMIT_EXCEEDED: task '" + taskID + "' reached max_attempts=" + task.max_attempts)
+  }
+}
+
+export function requeueBlockedTask(state: SchedulerState, taskID: string, reason: string, now = new Date().toISOString()): SchedulerState {
+  const task = state.tasks.find((entry) => entry.task_id === taskID)
+  if (!task) return state
+  assertRequeueAllowed(state, taskID)
+  const completed = new Set(state.tasks.filter((t) => t.status === "completed").map((t) => t.task_id))
+  task.status = task.depends_on.every((dep) => completed.has(dep)) ? "ready" : "pending"
+  task.active_attempt = null
+  task.reason = reason
+  record(state, "requeue", taskID, reason, now)
+  // Unblock dependents that were only blocked due to this upstream dependency.
+  const queue = [taskID]
+  const seen = new Set<string>([taskID])
+  while (queue.length) {
+    const current = queue.shift()!
+    for (const dependent of state.tasks) {
+      if (!dependent.depends_on.includes(current) || seen.has(dependent.task_id)) continue
+      seen.add(dependent.task_id)
+      if (dependent.status === "blocked" && dependent.reason === "dependency '" + current + "' is blocked" && !dependent.active_attempt) {
+        dependent.status = dependent.depends_on.every((dep) => completed.has(dep)) ? "ready" : "pending"
+        dependent.reason = null
+        queue.push(dependent.task_id)
+      }
+    }
+  }
+  return state
 }
 
 /** Fencing check: a stale attempt cannot mutate scheduler state (T-12). */
@@ -287,6 +661,16 @@ export function assertLeaseEpoch(state: SchedulerState, taskID: string, leaseEpo
 
 export function completeAttempt(state: SchedulerState, taskID: string, leaseEpoch: number, now = new Date().toISOString()): void {
   const task = assertLeaseEpoch(state, taskID, leaseEpoch, now)
+  const attempt = task.active_attempt!
+  if (attempt.stop_requested_at) {
+    finalizeStoppedAttempt(state, task, leaseEpoch, attempt.stop_disposition ?? "blocked", attempt.stop_reason ?? "stop requested before completion", now)
+    return
+  }
+  const depError = failedDependencyReason(state, task)
+  if (depError) {
+    finalizeStoppedAttempt(state, task, leaseEpoch, "blocked", depError, now)
+    return
+  }
   task.status = "completed"
   task.active_attempt = null
   record(state, "complete", taskID, "attempt " + leaseEpoch + " completed; execution slot released", now)
@@ -313,7 +697,11 @@ export function stopAttempt(
   if (status === "blocked") propagateFailure(state, taskID, "dependency '" + taskID + "' is blocked", now)
 }
 
-/** Cascade BLOCKED to every transitive dependent. Returns the blocked ids. */
+/**
+ * Cascade BLOCKED to every transitive dependent. Running dependents retain
+ * their active attempt and execution slot with a pending-stop marker until
+ * their execution is confirmed terminal. Returns the affected ids.
+ */
 export function propagateFailure(state: SchedulerState, taskID: string, reason: string, now = new Date().toISOString()): string[] {
   const blocked: string[] = []
   const queue = [taskID]
@@ -324,14 +712,24 @@ export function propagateFailure(state: SchedulerState, taskID: string, reason: 
       if (!task.depends_on.includes(current) || seen.has(task.task_id)) continue
       seen.add(task.task_id)
       if (task.status === "completed" || task.status === "abandoned") continue
+      if (task.status === "running" && task.active_attempt) {
+        if (!task.active_attempt.stop_requested_at) {
+          task.active_attempt.stop_requested_at = now
+          task.active_attempt.stop_disposition = "blocked"
+          task.active_attempt.stop_reason = reason
+          record(state, "block", task.task_id, "STOP_REQUESTED (blocked): " + reason + "; dependent execution slot retained pending termination confirmation", now)
+        }
+        blocked.push(task.task_id)
+        queue.push(task.task_id)
+        continue
+      }
       task.status = "blocked"
       task.reason = reason
-      if (task.active_attempt) task.active_attempt = null
       blocked.push(task.task_id)
       queue.push(task.task_id)
+      record(state, "block", task.task_id, reason, now)
     }
   }
-  for (const id of blocked) record(state, "block", id, reason, now)
   return blocked
 }
 
@@ -348,16 +746,39 @@ export function normalizeScheduler(value: unknown): SchedulerState {
         status: task.status,
         sequence: Number(task.sequence),
         active_attempt: task.active_attempt
-          ? { attempt: Number(task.active_attempt.attempt), lease_epoch: Number(task.active_attempt.lease_epoch), session_id: task.active_attempt.session_id ?? null }
+          ? {
+              attempt: Number(task.active_attempt.attempt),
+              lease_epoch: Number(task.active_attempt.lease_epoch),
+              session_id: task.active_attempt.session_id ?? null,
+              started_at: task.active_attempt.started_at ?? null,
+              last_activity_at: task.active_attempt.last_activity_at ?? null,
+              pending_ask_at: task.active_attempt.pending_ask_at ?? null,
+              pending_mcp_at: task.active_attempt.pending_mcp_at ?? null,
+              watchdog_expired_at: task.active_attempt.watchdog_expired_at ?? null,
+              watchdog_expired_kind: task.active_attempt.watchdog_expired_kind ?? null,
+              stop_requested_at: task.active_attempt.stop_requested_at ?? null,
+              stop_disposition: task.active_attempt.stop_disposition ?? null,
+              stop_reason: task.active_attempt.stop_reason ?? null,
+            }
           : null,
         lease_epoch: Number(task.lease_epoch ?? 0),
+        attempts: Number(task.attempts ?? 0),
+        max_attempts: Number(task.max_attempts ?? DEFAULT_MAX_ATTEMPTS),
         reason: task.reason ?? null,
       }))
     : []
   if (tasks.length > MAX_TASKS) throw new Error("scheduler task limit exceeded")
   validateDag(tasks)
+  for (const task of tasks) {
+    if (!TASK_STATUSES.has(task.status)) throw new Error("unknown status in persisted task '" + task.task_id + "'")
+    if (!Number.isInteger(task.attempts) || task.attempts < 0) throw new Error("invalid attempts in persisted task '" + task.task_id + "'")
+    if (!Number.isInteger(task.max_attempts) || task.max_attempts < 1 || task.max_attempts > MAX_ATTEMPTS_CAP) {
+      throw new Error("invalid max_attempts in persisted task '" + task.task_id + "'")
+    }
+  }
   return {
     version: 1,
+    admission_paused: Boolean(input.admission_paused),
     capacity: {
       total_slots: Number(input.capacity?.total_slots ?? 4),
       reserved: {
@@ -365,9 +786,15 @@ export function normalizeScheduler(value: unknown): SchedulerState {
         verifier: Number(input.capacity?.reserved?.verifier ?? 0),
         recovery: Number(input.capacity?.reserved?.recovery ?? 0),
       },
+      ...(input.capacity?.route_limits && typeof input.capacity.route_limits === "object"
+        ? { route_limits: input.capacity.route_limits }
+        : {}),
     },
     tasks,
     decisions: Array.isArray(input.decisions) ? input.decisions.slice(-MAX_DECISIONS) : [],
+    route_samples: Array.isArray(input.route_samples)
+      ? input.route_samples.filter((s: any) => s && typeof s.route_id === "string" && typeof s.at === "string" && typeof s.tokens === "number").slice(-MAX_ROUTE_SAMPLES)
+      : [],
     next_sequence: Number(input.next_sequence ?? tasks.length + 1),
   }
 }

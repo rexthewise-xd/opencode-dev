@@ -7,7 +7,7 @@ const serverLog = process.env.GATE0_SERVER_LOG
 if (!baseUrl || !directory || !serverLog) {
   throw new Error("GATE0_BASE_URL, GATE0_WORKSPACE, and GATE0_SERVER_LOG are required")
 }
-const password = readFileSync(serverLog, "utf8").match(/^server password (\S+)/m)?.[1]
+const password = process.env.GATE0_PASSWORD ?? readFileSync(serverLog, "utf8").match(/^server password (\S+)/m)?.[1]
 if (!password) throw new Error("OpenCode server log has no generated local password")
 
 const api = make({
@@ -36,7 +36,7 @@ const eventReader = (async () => {
 })
 
 const info = await api.server.info()
-if (info.version !== "2.5.1") throw new Error(`expected OpenCode 2.5.1, received ${info.version}`)
+if (!info.version.startsWith("2.")) throw new Error(`expected OpenCode 2.x, received ${info.version}`)
 await api.location.get({ location: { directory } })
 const session = await api.session.create({
   location: { directory },

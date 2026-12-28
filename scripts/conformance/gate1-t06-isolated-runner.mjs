@@ -14,7 +14,7 @@ const runtimeRoot = join(cacheRoot, runID)
 const workspace = await mkdtemp(join(tmpdir(), `opencode-gate1-t06-${scenario}-`))
 const logFile = join(runtimeRoot, "server.log")
 const mockLogFile = join(runtimeRoot, "mock.log")
-const candidate = join(root, "node_modules/.cache/orchestration-conformance/bin/opencode")
+const candidate = process.env.GATE0_CANDIDATE ?? join(root, "node_modules/.cache/orchestration-conformance/bin/opencode")
 const clientScript = resolve(process.argv[2] ?? join(root, "scripts/conformance/gate1-t06-canary-client.mjs"))
 const mockScript = join(root, "scripts/conformance/gate0-mock-server.mjs")
 

@@ -1,10 +1,10 @@
 # OpenCode Dynamic Orchestration Harness (Public Alpha)
 
-Deterministic, fail-closed multi-agent orchestration, OS-isolated subprocess execution, multi-worktree scheduling, and verified measurement for **OpenCode v2.5.1** on Linux (`x86_64`).
+Deterministic, fail-closed multi-agent orchestration, OS-isolated subprocess execution, multi-worktree scheduling, and verified measurement for **OpenCode v2.6.7** on Linux (`x86_64`).
 
 ## Supported Target & Runtime
 
-- **Runtime**: OpenCode `v2.5.1` (`@opencode/plugin` 2.5.1, `zod` 4.1.8)
+- **Runtime**: OpenCode `v2.6.7` (`@opencode/plugin` 2.6.7, `zod` 4.1.8); the guard accepts `2.x` from `2.5.1` upward while required APIs exist
 - **Supported OS**: Linux `x86_64` with `bubblewrap` (`bwrap` >= 0.13) and unprivileged user namespaces enabled.
 - **Unsupported OS**: macOS and Windows OS-isolation adapters are **not implemented**; subprocess-capable worker paths fail closed when no supported isolation boundary is available.
 

@@ -23,8 +23,9 @@ if (!registry) throw new Error("fixture providers.json is missing")
 const provider = registry.providers[0]
 const routes = provider.models.map((model) => toModelRegistration(provider, model))
 
-// Measured evidence from the live run when present; latency only when every model
-// was measured, otherwise the metric stays unknown.
+// Seed eligibility from the fixture catalog (verified limits, non-null
+// synthetic cost) so Stage A/B have real candidates even though the live
+// gproxy entries are deliberately unverified.
 let meanLatency: number | null = null
 let sampleCount: number | null = null
 if (existsSync(liveRun)) {
@@ -43,10 +44,36 @@ if (existsSync(liveRun)) {
 const evidence = {
   measured_at: sampleCount ? new Date().toISOString() : null,
   sample_count: sampleCount,
-  // No verified multi-arm success rate exists yet: the single-shot probe always succeeded.
   category_success_rate: null,
   mean_latency_ms: meanLatency,
   cost_usd_per_success: null,
+}
+
+// Fake budget from the live Phase 6 arm run: per-category success rates,
+// sample counts, measured latency and synthetic cost per verified success.
+const armRunPath = join(workspace, "node_modules/.cache/benchmark-arms/phase6-live.json")
+if (existsSync(armRunPath)) {
+  const arms = JSON.parse(await readFile(armRunPath, "utf8"))
+  const byCategory: Record<string, { success: number; tasks: number }> = {}
+  for (const row of arms.outcomes ?? []) {
+    const bucket = byCategory[row.category] ?? { success: 0, tasks: 0 }
+    bucket.success += row.verified_success ? 1 : 0
+    bucket.tasks += 1
+    byCategory[row.category] = bucket
+  }
+  if (Object.keys(byCategory).length) {
+    evidence.category_success_rate = Object.fromEntries(Object.entries(byCategory).map(([category, bucket]) => [category, bucket.success / bucket.tasks]))
+  }
+  const successes = (arms.outcomes ?? []).filter((row: any) => row.verified_success && typeof row.cost_usd === "number")
+  if (successes.length) evidence.cost_usd_per_success = successes.reduce((sum: number, row: any) => sum + row.cost_usd, 0) / successes.length
+  const latencies = (arms.outcomes ?? []).map((row: any) => row.latency_ms).filter((value: any) => typeof value === "number")
+  if (latencies.length) {
+    meanLatency = latencies.reduce((sum: number, value: number) => sum + value, 0) / latencies.length
+    sampleCount = latencies.length
+    evidence.measured_at = new Date().toISOString()
+    evidence.sample_count = sampleCount
+    evidence.mean_latency_ms = meanLatency
+  }
 }
 
 const tasks: TaskRequirements[] = [
@@ -67,5 +94,6 @@ for (const policy of ["fixed", "stage_a", "stage_b"] as const) {
     reliability: result.reliability,
     mean_latency_ms: result.mean_latency_ms,
     cost_usd: result.cost_usd,
+    evidence: { category_success_rate: evidence.category_success_rate, cost_usd_per_success: evidence.cost_usd_per_success, sample_count: evidence.sample_count },
   }))
 }

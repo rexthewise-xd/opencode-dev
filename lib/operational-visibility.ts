@@ -8,12 +8,14 @@
  * Guarded controls obey lifecycle rules and explicitly clarify that pausing
  * admission or stopping scheduler admission NEVER terminates a live worker session.
  */
+import { existsSync } from "node:fs"
+import { readFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
-import { AGENT_CAPABILITIES } from "./agent-capabilities"
+import { AGENT_CAPABILITIES, getAgentCapability } from "./agent-capabilities"
 import { readProvidersRegistry } from "./provider-registry"
-import { readyQueue, runningSlots, stopAssignment, type SchedulerState } from "./scheduler-core"
+import { pauseAdmission, readyQueue, requestStopAssignment, requeueBlockedTask, routeCapacityPressure, runningSlots, schedule, type SchedulerState } from "./scheduler-core"
 import { readScheduler, updateScheduler } from "./scheduler-store"
-import { abandonWorkPackage, type WorkerRegistry } from "./worker-registry-core"
+import { abandonWorkPackage, reassignWorkPackage, retryWorkPackage, type WorkerRegistry } from "./worker-registry-core"
 import { readWorkerRegistry, updateWorkerRegistry } from "./worker-registry-store"
 import { readWorktreeRegistry, type WorktreeRegistry } from "./worktree-manager"
 
@@ -22,15 +24,24 @@ export interface OperationalSnapshot {
   workspace_root: string
   task_assignment_tree: Array<{
     assignment_id: string
+    slice_id: string
     target_agent: string
+    selected_profile: string
+    role_contract: ReturnType<typeof getAgentCapability> | null
+    logical_model: string | null
+    actual_model: string | null
     status: string
     dispatch_session_id: string | null
     claimed_session_id: string | null
     writable_paths: string[]
+    worktree_boundary: { worktree_path: string; branch: string; cargo_target_dir: string; phase: string } | null
     verification_outcome: string | null
     close_reason: string | null
+    created_at: string
+    updated_at: string
   }>
   dependency_graph: {
+    admission_paused: boolean
     capacity: SchedulerState["capacity"]
     running_slots: ReturnType<typeof runningSlots>
     ready_queue: string[]
@@ -40,7 +51,10 @@ export interface OperationalSnapshot {
       role: string
       status: string
       lease_epoch: number
+      attempts: number
+      max_attempts: number
       active_session_id: string | null
+      watchdog_expired_kind: string | null
       reason: string | null
     }>
     recent_decisions: SchedulerState["decisions"]
@@ -50,8 +64,34 @@ export interface OperationalSnapshot {
   active_sessions: WorkerRegistry["workers"]
   resource_claims: WorkerRegistry["conflicts"]
   worktree_boundaries: WorktreeRegistry["worktrees"]
+  budget_and_usage: {
+    observed_requests: number | null
+    observed_cost_usd: number | null
+    rpm_tpm_pressure: string | null
+    source: string | null
+  }
   pending_verification: string[]
+  remediation_candidates: string[]
   failures_and_abandoned: Array<{ assignment_id: string; status: string; reason: string | null }>
+  event_timeline: Array<{ at: string; source: "scheduler" | "assignment" | "worktree"; id: string | null; detail: string }>
+}
+
+async function readProfileDeclaredModel(workspaceRoot: string, agent: string): Promise<string | null> {
+  const candidates = [
+    join(workspaceRoot, "agents", agent + ".md"),
+    process.env.OPENCODE_CONFIG_DIR ? join(process.env.OPENCODE_CONFIG_DIR, "agents", agent + ".md") : "",
+  ].filter(Boolean)
+  for (const file of candidates) {
+    if (!existsSync(file)) continue
+    try {
+      const content = await readFile(file, "utf8")
+      const match = content.match(/^model:\s*(\S+)\s*$/m)
+      if (match) return match[1]
+    } catch {
+      /* ignore unreadable profile */
+    }
+  }
+  return null
 }
 
 export async function buildOperationalSnapshot(workspaceRoot: string): Promise<OperationalSnapshot> {
@@ -63,20 +103,66 @@ export async function buildOperationalSnapshot(workspaceRoot: string): Promise<O
   const worktrees = await readWorktreeRegistry(root)
   const providers = await readProvidersRegistry(root)
 
+  const worktreeByAssignment = new Map(worktrees.worktrees.map((w) => [w.assignment_id, w]))
+  const modelCache = new Map<string, string | null>()
+  for (const a of registry.assignments) {
+    if (!modelCache.has(a.target_agent)) {
+      modelCache.set(a.target_agent, await readProfileDeclaredModel(root, a.target_agent))
+    }
+  }
+
+  const timeline: OperationalSnapshot["event_timeline"] = [
+    ...scheduler.decisions.slice(-20).map((d) => ({
+      at: d.at,
+      source: "scheduler" as const,
+      id: d.task_id,
+      detail: `${d.kind}: ${d.detail}`,
+    })),
+    ...registry.assignments.map((a) => ({
+      at: a.updated_at,
+      source: "assignment" as const,
+      id: a.assignment_id,
+      detail: `status=${a.status}${a.verification_outcome ? ` verify=${a.verification_outcome}` : ""}`,
+    })),
+    ...worktrees.worktrees.map((w) => ({
+      at: w.updated_at,
+      source: "worktree" as const,
+      id: w.assignment_id,
+      detail: `phase=${w.phase} branch=${w.branch}`,
+    })),
+  ].sort((a, b) => a.at.localeCompare(b.at)).slice(-40)
+
   return {
     generated_at: new Date().toISOString(),
     workspace_root: root,
-    task_assignment_tree: registry.assignments.map((a) => ({
-      assignment_id: a.assignment_id,
-      target_agent: a.target_agent,
-      status: a.status,
-      dispatch_session_id: a.dispatch_session_id ?? null,
-      claimed_session_id: a.claimed_session_id ?? null,
-      writable_paths: a.writable_paths,
-      verification_outcome: a.verification_outcome ?? null,
-      close_reason: a.close_reason ?? null,
-    })),
+    task_assignment_tree: registry.assignments.map((a) => {
+      const wt = worktreeByAssignment.get(a.assignment_id)
+      return {
+        assignment_id: a.assignment_id,
+        slice_id: a.slice_id,
+        target_agent: a.target_agent,
+        selected_profile: a.target_agent,
+        role_contract: getAgentCapability(a.target_agent)
+          ? { agent: a.target_agent, ...getAgentCapability(a.target_agent) }
+          : null,
+        logical_model: modelCache.get(a.target_agent) ?? null,
+        // Actual runtime model is only reported when telemetry evidence attests it.
+        actual_model: null,
+        status: a.status,
+        dispatch_session_id: a.dispatch_session_id ?? null,
+        claimed_session_id: a.claimed_session_id ?? null,
+        writable_paths: a.writable_paths,
+        worktree_boundary: wt
+          ? { worktree_path: wt.worktree_path, branch: wt.branch, cargo_target_dir: wt.cargo_target_dir, phase: wt.phase }
+          : null,
+        verification_outcome: a.verification_outcome ?? null,
+        close_reason: a.close_reason ?? null,
+        created_at: a.created_at,
+        updated_at: a.updated_at,
+      }
+    }),
     dependency_graph: {
+      admission_paused: scheduler.admission_paused,
       capacity: scheduler.capacity,
       running_slots: runningSlots(scheduler),
       ready_queue: readyQueue(scheduler).map((t) => t.task_id),
@@ -86,7 +172,10 @@ export async function buildOperationalSnapshot(workspaceRoot: string): Promise<O
         role: t.role,
         status: t.status,
         lease_epoch: t.lease_epoch,
+        attempts: t.attempts,
+        max_attempts: t.max_attempts,
         active_session_id: t.active_attempt?.session_id ?? null,
+        watchdog_expired_kind: t.active_attempt?.watchdog_expired_kind ?? null,
         reason: t.reason,
       })),
       recent_decisions: scheduler.decisions.slice(-20),
@@ -99,17 +188,46 @@ export async function buildOperationalSnapshot(workspaceRoot: string): Promise<O
     active_sessions: registry.workers,
     resource_claims: registry.conflicts,
     worktree_boundaries: worktrees.worktrees,
+    budget_and_usage: (() => {
+      const pressureMap = routeCapacityPressure(scheduler)
+      const routes = Object.entries(pressureMap)
+      const pressureSummary = routes.length
+        ? routes
+            .map(([route, p]) => `${route}:rpm=${p.rpm_used}/${p.rpm_limit ?? "unknown"},tpm=${p.tpm_used}/${p.tpm_limit ?? "unknown"}`)
+            .join("; ")
+        : null
+      return {
+        // Unknown usage/cost stays null unless live telemetry/spool evidence is wired.
+        observed_requests: routes.reduce((sum, [, p]) => sum + p.rpm_used, 0) || null,
+        observed_cost_usd: null,
+        rpm_tpm_pressure: pressureSummary,
+        source: pressureSummary ? "scheduler.route_samples" : null,
+      }
+    })(),
     pending_verification: registry.assignments
       .filter((a) => a.status === "ready_for_verification")
+      .map((a) => a.assignment_id),
+    remediation_candidates: registry.assignments
+      .filter((a) => a.status === "blocked" && a.verification_outcome === "fail")
       .map((a) => a.assignment_id),
     failures_and_abandoned: registry.assignments
       .filter((a) => a.status === "blocked" || a.status === "abandoned")
       .map((a) => ({ assignment_id: a.assignment_id, status: a.status, reason: a.close_reason ?? null })),
+    event_timeline: timeline,
   }
 }
 
+export type GuardedControlAction =
+  | "pause_admission"
+  | "resume_scheduling"
+  | "cancel_assignment"
+  | "reassign_assignment"
+  | "retry_assignment"
+  | "abandon_assignment"
+  | "request_verification"
+
 export interface GuardedControlResult {
-  action: "abandon_assignment" | "request_verification"
+  action: GuardedControlAction
   assignment_id: string
   status: string
   active_worker_session_terminated: false
@@ -122,15 +240,114 @@ export interface GuardedControlResult {
  */
 export async function executeGuardedControl(input: {
   workspaceRoot: string
-  action: "abandon_assignment" | "request_verification"
+  action: GuardedControlAction
   assignmentId: string
   actor: string
   reason: string
+  targetAgent?: string
+  verificationAgent?: string
 }): Promise<GuardedControlResult> {
   const root = resolve(input.workspaceRoot)
   const stateDir = join(root, ".opencode", "state")
   const registryFile = join(stateDir, "worker-registry.json")
   const schedulerFile = join(stateDir, "scheduler.json")
+
+  if (input.action === "pause_admission" || input.action === "resume_scheduling") {
+    const paused = input.action === "pause_admission"
+    await updateScheduler(schedulerFile, (state) => {
+      pauseAdmission(state, paused, new Date().toISOString())
+      if (!paused) schedule(state, new Date().toISOString())
+      return state
+    })
+    return {
+      action: input.action,
+      assignment_id: input.assignmentId,
+      status: paused ? "admission_paused" : "admission_resumed",
+      active_worker_session_terminated: false,
+      note: paused
+        ? "New admissions are refused; live worker sessions and their scheduler slots are untouched."
+        : "Scheduling admission resumed; live worker sessions were not modified.",
+    }
+  }
+
+  if (input.action === "cancel_assignment") {
+    const currentReg = await readWorkerRegistry(registryFile, true)
+    const target = currentReg.assignments.find((a) => a.assignment_id === input.assignmentId)
+    if (!target) throw new Error("cannot cancel unknown assignment '" + input.assignmentId + "'")
+    if (target.status !== "ready" && target.status !== "dispatching") {
+      throw new Error("cancel_assignment is only valid pre-claim (ready/dispatching); current status=" + target.status)
+    }
+    const nextReg = await updateWorkerRegistry(registryFile, (current) =>
+      abandonWorkPackage(current, {
+        assignmentID: input.assignmentId,
+        actor: input.actor,
+        reason: "cancelled: " + input.reason,
+      }),
+    )
+    const updated = nextReg.assignments.find((a) => a.assignment_id === input.assignmentId)
+    let pendingStop = false
+    await updateScheduler(schedulerFile, (state) => {
+      const task = state.tasks.find((t) => t.task_id === input.assignmentId)
+      const expectedEpoch = task?.active_attempt?.lease_epoch ?? null
+      const res = requestStopAssignment(state, input.assignmentId, expectedEpoch, "abandoned", "guarded control cancel: " + input.reason)
+      pendingStop = res.pending_stop
+      return state
+    })
+    return {
+      action: "cancel_assignment",
+      assignment_id: input.assignmentId,
+      status: updated?.status ?? "unknown",
+      active_worker_session_terminated: false,
+      note: pendingStop
+        ? "Stop requested for assignment; execution slot remains reserved pending confirmed worker termination. Any running OpenCode session is NOT terminated by this control."
+        : "Unclaimed assignment cancelled and scheduler task stopped; any running OpenCode session is NOT terminated by this control.",
+    }
+  }
+
+  if (input.action === "retry_assignment") {
+    const nextReg = await updateWorkerRegistry(registryFile, (current) =>
+      retryWorkPackage(current, {
+        assignmentID: input.assignmentId,
+        actor: input.actor,
+        reason: input.reason,
+      }),
+    )
+    const updated = nextReg.assignments.find((a) => a.assignment_id === input.assignmentId)
+    await updateScheduler(schedulerFile, (state) => requeueBlockedTask(state, input.assignmentId, "retry: " + input.reason))
+    return {
+      action: "retry_assignment",
+      assignment_id: input.assignmentId,
+      status: updated?.status ?? "unknown",
+      active_worker_session_terminated: false,
+      note: "Blocked assignment reset to ready for fresh dispatch; prior lease epochs remain fenced.",
+    }
+  }
+
+  if (input.action === "reassign_assignment") {
+    if (!input.targetAgent) throw new Error("reassign_assignment requires targetAgent")
+    const nextReg = await updateWorkerRegistry(registryFile, (current) =>
+      reassignWorkPackage(current, {
+        assignmentID: input.assignmentId,
+        actor: input.actor,
+        targetAgent: input.targetAgent!,
+        verificationAgent: input.verificationAgent,
+        reason: input.reason,
+      }),
+    )
+    const updated = nextReg.assignments.find((a) => a.assignment_id === input.assignmentId)
+    await updateScheduler(schedulerFile, (state) => {
+      const task = state.tasks.find((t) => t.task_id === input.assignmentId)
+      if (task?.status === "blocked") requeueBlockedTask(state, input.assignmentId, "reassigned to " + input.targetAgent)
+      return state
+    })
+    return {
+      action: "reassign_assignment",
+      assignment_id: input.assignmentId,
+      status: updated?.status ?? "unknown",
+      active_worker_session_terminated: false,
+      note: "Assignment reassigned to '" + input.targetAgent + "' and marked ready for dispatch.",
+    }
+  }
 
   if (input.action === "abandon_assignment") {
     const nextReg = await updateWorkerRegistry(registryFile, (current) =>
@@ -141,8 +358,12 @@ export async function executeGuardedControl(input: {
       }),
     )
     const updated = nextReg.assignments.find((a) => a.assignment_id === input.assignmentId)
+    let pendingStop = false
     await updateScheduler(schedulerFile, (state) => {
-      stopAssignment(state, input.assignmentId, "abandoned", "guarded control abandon: " + input.reason)
+      const task = state.tasks.find((t) => t.task_id === input.assignmentId)
+      const expectedEpoch = task?.active_attempt?.lease_epoch ?? null
+      const res = requestStopAssignment(state, input.assignmentId, expectedEpoch, "abandoned", "guarded control abandon: " + input.reason)
+      pendingStop = res.pending_stop
       return state
     })
     return {
@@ -150,7 +371,9 @@ export async function executeGuardedControl(input: {
       assignment_id: input.assignmentId,
       status: updated?.status ?? "unknown",
       active_worker_session_terminated: false,
-      note: "Assignment abandoned in registry and scheduler slot released; any live OpenCode worker session is NOT terminated by this control.",
+      note: pendingStop
+        ? "Stop requested for assignment; execution slot remains reserved pending confirmed worker termination. Any live OpenCode worker session is NOT terminated by this control."
+        : "Assignment abandoned in registry and scheduler slot released; any live OpenCode worker session is NOT terminated by this control.",
     }
   }
 

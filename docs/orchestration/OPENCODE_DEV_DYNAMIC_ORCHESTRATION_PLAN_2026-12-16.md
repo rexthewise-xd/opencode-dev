@@ -1,13 +1,13 @@
 # OpenCode Dev — Dynamic Orchestration, Model Allocation, Reliability and Release Roadmap
 
-**Status:** Waves 0-5 complete; Phase 0 inventory open. Gate 0 (T-01-T-05) passed on pinned OpenCode v2.5.1 / `@opencode/plugin` v2.5.1; Wave 5 (multi-worktree + Phase 12 operational visibility) shipped 22 Dec 2026 and verified 214/214 script tests, 72/72 observability tests.
+**Status:** Waves 0-5 complete; Phase 0 closed 26 December 2026 (`docs/orchestration/PHASE0_BASELINE_INVENTORY_2026-12-26.md`). Gate 0 (T-01-T-05) passed on OpenCode 2.5.1 and re-verified on 2.6.7 (26 Dec 2026) with `@opencode/plugin` 2.6.7 under a `2.x >= 2.5.1` + required-API runtime guard; Wave 5 (multi-worktree + Phase 12 operational visibility) shipped 22 Dec 2026 and verified 215/215 script tests, 72/72 observability tests.
 **Assessment date:** 16 December 2026
 **Scope:** OpenCode Dev only: its orchestration, OpenCode runtime adapter, policy enforcement, state, telemetry, benchmarking, portability and public release.
 **Operating constraint during this assessment:** No running process, session, service, database or runtime configuration is to be paused, restarted, terminated or changed.
 
 **Implementation authorization update (16 December 2026):** The user authorized implementation and explicitly authorized restarting and modifying OpenCode Dev as many times as needed. This supersedes the assessment-only constraint above for implementation work inside `/home/rex/.config/opencode-dev`. It does not authorize changes outside OpenCode Dev. Every restart, stateful probe, migration, backup, result and recovery step must be recorded in `IMPLEMENTATION_LOG_2026-12-16.md`.
 
-**Implementation checkpoint (16 December 2026):** The 500-line agent-file ceiling has been removed from `AGENTS.md`; cohesive files may remain over 500 lines when splitting is unnecessary, unsafe under path permissions, or reduces cohesion. The source migration pins `@opencode/plugin` 2.5.1 and the harness tool plugin fails closed unless the runtime is exactly 2.5.1 with the required APIs. Gate 0 T-01–T-05 passed against the isolated 2.5.1 candidate: authenticated headless harness invocation, exact child read/edit permissions under a broad-allow parent, assignment-tagged actual route reporting and fail-closed unavailable routes, plus runtime checks for truncated/empty/missing output. Full source tests pass. The user updated the laptop OpenCode binary to 2.5.1; the stale OpenCode Dev server process was restarted and its authenticated API and session lifecycle smoke checks passed on 2.5.1. This does not complete the Phase 0 source/live-state inventory or claim a production-model harness invocation. See the implementation log for evidence, recovery snapshots, and limits.
+**Implementation checkpoint (16 December 2026 — historical, superseded by the 26 December 2026 runtime-drift fix):** The 500-line agent-file ceiling has been removed from `AGENTS.md`; cohesive files may remain over 500 lines when splitting is unnecessary, unsafe under path permissions, or reduces cohesion. The source migration pinned `@opencode/plugin` 2.5.1 and the harness tool plugin then failed closed unless the runtime was exactly 2.5.1 with the required APIs. Gate 0 T-01–T-05 passed against the isolated 2.5.1 candidate: authenticated headless harness invocation, exact child read/edit permissions under a broad-allow parent, assignment-tagged actual route reporting and fail-closed unavailable routes, plus runtime checks for truncated/empty/missing output. Full source tests pass. The user updated the laptop OpenCode binary to 2.5.1; the stale OpenCode Dev server process was restarted and its authenticated API and session lifecycle smoke checks passed on 2.5.1. This does not complete the Phase 0 source/live-state inventory or claim a production-model harness invocation. See the implementation log for evidence, recovery snapshots, and limits.
 
 ## 1. Executive direction
 
@@ -1125,6 +1125,8 @@ The critical path is therefore: **runtime lock → security/isolation → durabl
 
 The initial read-only host inspection recorded OpenCode v2.5.0 with @opencode-ai SDK/plugin packages at 1.4.7. Gate 0 subsequently selected and validated native V2 OpenCode / @opencode/plugin 2.5.1 against the isolated conformance suite before the user updated the laptop binary. The service was then restarted onto 2.5.1 and passed authenticated API/session smoke checks. Keep this record distinct from production-model harness conformance, which remains unverified.
 
+**Runtime drift (26 December 2026):** the host `opencode` package was upgraded to 2.6.7 (and briefly 2.6.4) by pacman. Because the guard required `app.version === "2.5.1"` exactly, `harness-tools` failed its guard canary and registered zero tools; an orchestration session in `/home/rex/Code/DRU` stalled with no harness assignment tools. The guard now accepts any `2.x` version `>= 2.5.1` when every required API is present (unknown major lines and older versions still fail closed), `@opencode/plugin` is 2.6.7, and all Gate 0 / T-06 isolated conformance fixtures were rerun against the real 2.6.7 binary and passed. Exact-pin checks in conformance clients were relaxed to the `2.x` line. The paused plan was not the cause.
+
 Do not switch the production service between runtime lines as part of exploratory testing. In this implementation, the user reported updating the laptop binary and explicitly requested checking and restarting OpenCode Dev; only `opencode-dev-server.service` was restarted after the isolated 2.5.1 contract passed. Back up the actual OpenCode database, harness registry, configuration and service definitions before any future runtime migration. Validate session-history migration and rollback on copies first. A migration that skips sessions, creates empty shadow sessions or cannot restore the previous database/config is a hard stop.
 
 The earlier assessment-only restriction on changing processes was superseded by the user's implementation authorization and subsequent explicit restart request. The collector and dashboard services, databases, and runtime configuration were not changed.
@@ -1146,6 +1148,8 @@ The earlier assessment-only restriction on changing processes was superseded by 
 Deliverables: source-of-truth map, runtime/API compatibility matrix, baseline inventory, known limitations register, preservation and rollback record.
 
 Exit: one exact supported runtime contract is selected and every planned change has a source file, live-state dependency, version boundary and rollback path.
+
+**Closed 26 December 2026:** all deliverables are consolidated in `docs/orchestration/PHASE0_BASELINE_INVENTORY_2026-12-26.md`. The selected contract is OpenCode major line `2`, `>= 2.5.1`, with required APIs checked (verified `2.6.7`; `@opencode/plugin` 2.6.7 + `zod` 4.1.8). The service was restarted onto the fixed guard at 16:37 IST and authenticated `server.info()` returned `2.6.7`. Remaining known limitations (production-model harness invocation on the live service, Gate 1 T-07–T-10 re-run on 2.6.7, CI Bun pin drift, external DRU double-active slice) are recorded in the inventory's §4.
 
 ### Phase 1 — OpenCode runtime compatibility and versioned adapter
 
@@ -1175,6 +1179,8 @@ Deliverables: versioned runtime-adapter interface, runtime conformance report, s
 
 Exit: one coherent runtime/plugin/SDK contract passes T-01 and T-02 and is pinned in CI.
 
+**Closed 26 December 2026:** `OpenCodeRuntimeAdapter` and `createOpenCodeV2Adapter` in `lib/open-code-runtime.ts` (wired by `plugins/harness-tools.ts`, normalizing `location.directory` on `session.create` and mapping `promptAsync` to `ctx.session.prompt`); CI and compatibility matrix aligned to Bun `1.5.0`; zero V1 `@opencode-ai/*` imports in live code. Full conformance report and unavailable/unstable surface list recorded in `docs/orchestration/PHASE1_RUNTIME_CONFORMANCE_2026-12-26.md`. Isolated T-01–T-06 passed on real `/usr/bin/opencode` 2.6.7.
+
 ### Phase 2 — Formal capability roles and cooperative-tool enforcement
 
 **Priority: P0 — Wave 1**
@@ -1193,6 +1199,8 @@ Exit: one coherent runtime/plugin/SDK contract passes T-01 and T-02 and is pinne
 Deliverables: capability schema, role-instance schema, permission compiler, guard canary, canonical-path policy and focused conformance/security tests.
 
 Exit: T-03, T-06 and T-07 pass; two temporary roles can use the same reusable profile without gaining one another's authority, and a failed canary dispatches zero workers.
+
+**Closed 26 December 2026:** `ComposableCapability`, `RoleInstance` (`schema_version: 1`), `capabilitiesForAgent`, `createRoleInstance`, and `compileRoleSessionPermissions` added in `lib/agent-capabilities.ts`; `plugins/harness-tools.ts` (`harness_dispatch_assignment`) compiles per-assignment `RoleInstance` + narrow `session.create` permissions (`*` deny, `subagent`/`execute`/`session.move` deny, exact `writable_paths` allow); `plugins/rust-gate.ts` enforces `lease_epoch` + `session_id` fencing against `scheduler.json` (`STALE_LEASE_EPOCH`). Focused role-instance/lease tests, full unit/observability suites, and isolated T-03/T-06/T-07 conformance on OpenCode 2.6.7 pass.
 
 ### Phase 3 — Dynamic DAG scheduler and variable team sizing
 
@@ -1216,6 +1224,8 @@ Deliverables: scheduler contract, dependency/failure model, slot/reservation sch
 
 Exit: T-12 and T-13 pass; the scheduler handles cycles, failure propagation and capacity pressure without stale mutation or blocked-slot starvation.
 
+**Closed 27 December 2026:** Wired `depends_on` DAG validation and `max_attempts` (default 3, cap 10) across `lib/work-package.ts`, `lib/worker-registry-core.ts`, `lib/worker-registry-store.ts`, `lib/scheduler-core.ts`, and `plugins/harness-tools.ts`. `plugins/worker-registry.ts` releases worker slots on `ready_for_verification` via `awaitVerification` while keeping dependents gated until `harness_record_verification` (`settleVerification` PASS/FAIL), and tracks `permission.asked`/`permission.replied`, MCP, and tool activity against `lib/watchdog.ts` (`ask_inactivity`, `mcp_inactivity`, `inactivity`, `wall_clock` — timeout records `WATCHDOG_TIMEOUT` without releasing claims). Added `selectProfilesForCapabilities` in `lib/agent-capabilities.ts` and exposed `attempts`/`max_attempts`/`watchdog_expired_kind` in `lib/operational-visibility.ts`. Full unit (`224/224`) and observability (`72/72`) suites, plugin bundle build (`11/11`), and `repo-audit.ts` pass. Remaining Phase 4A/7 live RPM/TPM admission and coordinator session rotation stay tracked in their respective phases.
+
 ### Phase 4A — Cold-start model eligibility and deterministic selection
 
 **Priority: P1 — Wave 2**
@@ -1231,6 +1241,8 @@ Exit: T-12 and T-13 pass; the scheduler handles cycles, failure propagation and 
 Deliverables: route registry, provenance/schema rules, deterministic selector, dry-run report and route-conformance tests.
 
 Exit: T-04 and T-16 pass. Unknown limits remain UNKNOWN; the selector refuses a required-but-unverified capability rather than using generic defaults.
+
+**Closed 27 December 2026 (Wave 2):** `lib/provider-registry.ts` (`buildModelRegistry`), `lib/scheduler-core.ts` (`route_limits`, `route_samples`, `canAdmitRouteCapacity`, `recordRouteUsage`, `routeCapacityPressure`), `plugins/harness-tools.ts` (`harness_dispatch_assignment` validates profile route eligibility against `providers.json` and enforces/records scheduler RPM/TPM admission), `plugins/worker-registry.ts` (records actual token usage from `session.step.ended`), and `lib/operational-visibility.ts` (`budget_and_usage.rpm_tpm_pressure`) wired and verified (`228/228` unit tests, `72/72` observability tests, `11/11` plugin builds, `repo-audit.ts` clean). Note: live `providers.json` entries keep `verified_at: null` until explicitly verified, so unverified routes fail closed when `providers.json` is enforced or remain `unverified` when absent.
 
 ### Phase 4B — Empirical model optimization
 
@@ -1268,6 +1280,8 @@ Deliverables: complete measurement-gap report, provider usage normalization matr
 
 Exit: T-15 and T-17 pass; 100% of benchmark request/tool rows map to a benchmark task/assignment or are explicitly rejected from the run. Unknown usage/cost remains unknown.
 
+**Closed 27 December 2026 (Wave 2):** `providers.json` schema/registry (`lib/provider-registry.ts`), provider-native usage normalization & reconciliation (`lib/provider-usage.ts`), tiered USD pricing & cache-write anomaly detection (`observability/economics/measurement.ts`, `observability/economics/pricing.ts`), benchmark attribution & audited export (`lib/benchmark-attribution.ts`, `lib/benchmark-export.ts`), and SQLite migrations/spool ingestion (`observability/store/migrations.ts`, `observability/collector/opencode-events.ts`, `observability/collector/spool-ingester.ts`) all pass Gate 3 (`T-15`–`T-17`) and are wired into live telemetry and scheduler capacity accounting.
+
 ### Phase 6 — Matched orchestration benchmark
 
 **Priority: P1 — Wave 3, after Gates 0–3**
@@ -1284,6 +1298,8 @@ Exit: T-15 and T-17 pass; 100% of benchmark request/tool rows map to a benchmark
 
 Deliverables: reproducible benchmark suite, screening/confirmatory datasets, bias and power report, per-category descriptions and pre-registered outcome analysis.
 
+**Partial 27 December 2026 (live screening probe):** `scripts/benchmark-arms.ts` (composite suite, 3 fixtures × 4 arms × 1 trial on the live `gproxy:default` route) completed with 0 parity violations (`node_modules/.cache/benchmark-arms/phase6-live.json`, hash `h329fbdbc`): composite-arith failed in all arms (capability ceiling), composite-rust passed for SA-Verified/FA/DA but failed SA-Direct, composite-mixed split. Synthetic fake-budget costs: SA-Direct ~$0.29–0.30/task vs DA ~$1.18–1.78/task. A live end-to-end orchestrator → coder DAG run on a disposable workspace confirmed dispatch, claim, edit, `harness_submit_result`, `ready_for_verification`, slot release and dependency gating on `2.6.7`. Full 21/35-fixture pre-registered screening/confirmation runs remain open (budget permitting).
+
 ### Phase 7 — Isolated model-allocation experiment
 
 **Priority: P1 — Wave 4**
@@ -1297,6 +1313,8 @@ After orchestration parity data exists:
 6. Produce measured route-selection rules and confidence/staleness levels.
 
 Deliverables: model-allocation benchmark and evidence-backed, reproducible model policy.
+
+**Partial 27 December 2026:** `scripts/model-allocation-run.ts` now seeds measured evidence (per-category success rates, synthetic cost per verified success, mean latency, sample count) from the live Phase 6 arm run. All three policies produce evidence-backed output: fixed and Stage A select `default` (first requirement-eligible route); Stage B selects `coder` (lowest measured cost among eligible routes) instead of refusing for lack of evidence. Reliability 0.5 on the 4-task fixture set; costs stay $0 because fixture-route token consumption is unmeasured.
 
 ### Phase 8 — Multi-worktree execution and integration
 

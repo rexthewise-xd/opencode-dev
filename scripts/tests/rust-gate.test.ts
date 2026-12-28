@@ -59,6 +59,27 @@ function writeRegistry(root: string, workers: WorkerRecord[]) {
   writeFileSync(join(root, ".opencode", "state", "worker-registry.json"), JSON.stringify(registry))
 }
 
+function writeSchedulerState(root: string, taskId: string, sessionId: string, leaseEpoch: number, activeLeaseEpoch = leaseEpoch, status = "running") {
+  writeFileSync(join(root, ".opencode", "state", "scheduler.json"), JSON.stringify({
+    version: 1,
+    admission_paused: false,
+    capacity: { total_slots: 4, reserved: { coordinator: 0, verifier: 1, recovery: 1 } },
+    tasks: [{
+      task_id: taskId,
+      depends_on: [],
+      role: "worker",
+      slots: 1,
+      priority: 0,
+      status,
+      sequence: 1,
+      lease_epoch: leaseEpoch,
+      active_attempt: { attempt: activeLeaseEpoch, lease_epoch: activeLeaseEpoch, session_id: sessionId },
+      reason: null,
+    }],
+    decisions: [],
+  }))
+}
+
 async function withGate(run: (before: (event: any) => Promise<void>, root: string) => Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), "rust-gate-policy-"))
   mkdirSync(join(root, "src"), { recursive: true })
@@ -288,5 +309,18 @@ test("harness_claim reservation is not blocked by the pre-existing file-ownershi
         files: ["src/lib.rs"],
       },
     })).resolves.toBeUndefined()
+  })
+})
+
+test("rust-gate fences stale lease epochs and mismatched scheduler sessions (Phase 2)", async () => {
+  await withGate(async (before, root) => {
+    writeFileSync(join(root, ".opencode", "state", "slice-01.md"), activeState)
+    writeRegistry(root, [worker("coder-1", "coder", ["src/lib.rs"])])
+    writeSchedulerState(root, "task-coder-1", "coder-1", 2, 1, "running")
+    await expect(before(coderEvent("src/lib.rs"))).rejects.toThrow("STALE_LEASE_EPOCH")
+    writeSchedulerState(root, "task-coder-1", "coder-2", 2, 2, "running")
+    await expect(before(coderEvent("src/lib.rs"))).rejects.toThrow("STALE_LEASE_EPOCH")
+    writeSchedulerState(root, "task-coder-1", "coder-1", 2, 2, "running")
+    await expect(before(coderEvent("src/lib.rs"))).resolves.toBeUndefined()
   })
 })

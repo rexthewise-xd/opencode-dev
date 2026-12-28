@@ -2,6 +2,19 @@
 
 All notable changes to the OpenCode Dynamic Orchestration Harness are documented here.
 
+## [Unreleased]
+
+### Added
+- **Wave 2 completion (Phase 4A/5 runtime wiring):** route eligibility (`providers.json` → `selectModel`) and RPM/TPM admission (`scheduler.json` rolling 60s route samples, `canAdmitRouteCapacity`) wired into `harness_dispatch_assignment`; `plugins/worker-registry.ts` records actual per-step token usage; `buildOperationalSnapshot` exposes `rpm_tpm_pressure` and observed request counts.
+- **Coordinator rotation bounds (Phase 3.8/4.3):** `dispatch_parent_session_id` lineage in the worker registry; `harness_dispatch_assignment` refuses dispatch with `COORDINATOR_ROTATION_REQUIRED` when a coordinator session exceeds 24 children or depth 3.
+- **Phase 7 model-allocation evidence wiring:** `scripts/model-allocation-run.ts` now seeds `category_success_rate`, `cost_usd_per_success`, latency and sample count from the live Phase 6 arm run (`node_modules/.cache/benchmark-arms/phase6-live.json`) when present, so Stage B ranks on measured evidence instead of refusing.
+
+### Fixed
+- Runtime guard now accepts any OpenCode `2.x` version `>= 2.5.1` when all required APIs are present (verified on `2.6.7`), instead of pinning exact `2.5.1`; `@opencode/plugin`, conformance runtime and conformance clients updated to the `2.6.7` line. `rust-gate` active-slice denial now reports the actual active-slice count or an unreadable state directory.
+- `mergeWorkerRegistries` preserves claimed `owned_files` against a racing `session.step.started` (empty `owned_files`) so `rust-gate` never false-denies a valid claim; terminal scheduler slot sync moved after `applyWorkerEvent`.
+- `harness_dispatch_assignment` route eligibility is workspace-scoped only (no configRoot fallback), matching the authoritative-source rule.
+- `scripts/benchmark-arms.ts` duplicate `FIXTURES` declaration removed.
+
 ## [0.1.0-alpha] — 2026-12-21
 
 ### Added

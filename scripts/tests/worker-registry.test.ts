@@ -182,6 +182,55 @@ test("cross-process registry merges preserve the newest session state", () => {
   expect(result.workers.find((worker) => worker.session_id === "s2")?.status).toBe("active")
 })
 
+test("mergeWorkerRegistries preserves claimed owned_files when an active step event has empty owned_files", () => {
+  let claimed = addPackage(emptyWorkerRegistry(now), "task-merge-claim", "coder", ["src/lib.rs"], now)
+  claimed = claimWorkerFiles(claimed, workerInput("coder-merge", "coder", ["src/lib.rs"], "task-merge-claim"), now)
+  const staleStep = {
+    ...claimed,
+    workers: [{ ...claimed.workers[0], owned_files: [], last_event: "session.step.started", last_seen_at: "2026-12-10T18:00:05.000Z" }],
+  }
+  const merged = mergeWorkerRegistries(claimed, staleStep, "2026-12-10T18:00:05.000Z")
+  expect(merged.workers[0].owned_files).toEqual(["src/lib.rs"])
+  expect(merged.workers[0].assignment_id).toBe("task-merge-claim")
+})
+
+test("coordinatorSessionLineage bounds child count and nesting depth for rotation", async () => {
+  const { coordinatorSessionLineage } = await import("../../lib/worker-registry-core")
+  let reg = emptyWorkerRegistry(now)
+  reg = {
+    ...reg,
+    workers: [
+      { session_id: "orch-0", agent: "orchestrator", status: "active", slice_id: "s1", assignment_id: null, owned_files: [], parent_id: null, started_at: now, last_seen_at: now, last_event: "s" },
+      { session_id: "orch-1", agent: "orchestrator", status: "active", slice_id: "s1", assignment_id: null, owned_files: [], parent_id: "orch-0", started_at: now, last_seen_at: now, last_event: "s" },
+    ],
+    assignments: Array.from({ length: 24 }, (_, idx) => ({
+      assignment_id: "a-" + idx,
+      target_agent: "coder",
+      objective: "obj",
+      slice_id: "s1",
+      input_paths: [],
+      writable_paths: ["src/f" + idx + ".rs"],
+      expected_outputs: ["out"],
+      acceptance_criteria: ["ok"],
+      verification_agent: "verifier",
+      status: "completed" as const,
+      dispatch_session_id: "w-" + idx,
+      dispatch_parent_session_id: "orch-0",
+      claimed_session_id: "w-" + idx,
+      created_at: now,
+      updated_at: now,
+    })),
+  }
+  const childBound = coordinatorSessionLineage(reg, "orch-0")
+  expect(childBound.rotation_required).toBe(true)
+  expect(childBound.child_count).toBe(24)
+  const depthBound = coordinatorSessionLineage(reg, "orch-1", { maxChildren: 24, maxDepth: 1 })
+  expect(depthBound.rotation_required).toBe(true)
+  expect(depthBound.depth).toBe(1)
+  const ok = coordinatorSessionLineage(reg, "orch-1", { maxChildren: 24, maxDepth: 3 })
+  expect(ok.rotation_required).toBe(false)
+})
+
 test("cross-process merges prefer the fresher registry on equal timestamps", () => {
   let stale = emptyWorkerRegistry(now)
   stale = applyWorkerEvent(stale, { type: "session.step.started", data: { sessionID: "s1", agent: "coder" } }, slice, now)

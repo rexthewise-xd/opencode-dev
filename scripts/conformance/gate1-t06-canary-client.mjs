@@ -9,7 +9,7 @@ if (!baseUrl || !directory || !password || !serverLog) throw new Error("Gate 1 T
 
 const api = make({ baseUrl, headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` } })
 const info = await api.server.info()
-if (info.version !== "2.5.1") throw new Error(`expected OpenCode 2.5.1, received ${info.version}`)
+if (!info.version.startsWith("2.")) throw new Error(`expected OpenCode 2.x, received ${info.version}`)
 await api.location.get({ location: { directory } })
 
 // Drive one real session: plugin setup runs when the session is executed, so the

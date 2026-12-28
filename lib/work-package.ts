@@ -15,6 +15,8 @@ export interface WorkPackageInput {
   expected_outputs: string[]
   acceptance_criteria: string[]
   verification_agent: string
+  depends_on?: string[]
+  max_attempts?: number
 }
 
 export interface WorkPackageContext {
@@ -34,6 +36,8 @@ export interface ValidatedWorkPackage {
   expected_outputs: string[]
   acceptance_criteria: string[]
   verification_agent: string
+  depends_on: string[]
+  max_attempts: number
   preflight: {
     capability_registered: true
     target_scope_valid: true
@@ -154,6 +158,46 @@ export function validateWorkPackage(
     throw new Error("verification_agent must be separate from the implementation agent")
   }
 
+  const dependsOn = [...new Set((input.depends_on ?? []).map((value) => nonEmptyText(value, "depends_on", 120)))]
+  if (dependsOn.length !== (input.depends_on ?? []).length) throw new Error("depends_on contains duplicate entries")
+  if (dependsOn.includes(assignmentID)) throw new Error("assignment '" + assignmentID + "' cannot depend on itself")
+  for (const dependency of dependsOn) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(dependency)) throw new Error("depends_on contains an unsupported assignment id: '" + dependency + "'")
+    if (!context.registry.assignments.some((assignment) => assignment.assignment_id === dependency)) {
+      throw new Error("depends_on references unknown assignment '" + dependency + "'")
+    }
+  }
+  const maxAttempts = input.max_attempts ?? 3
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 10) {
+    throw new Error("max_attempts must be an integer between 1 and 10")
+  }
+  // Validate the combined dependency graph (existing packages plus this one).
+  const graph = [
+    ...context.registry.assignments.map((assignment) => ({ task_id: assignment.assignment_id, depends_on: assignment.depends_on ?? [] })),
+    { task_id: assignmentID, depends_on: dependsOn },
+  ]
+  const ids = new Set<string>()
+  for (const spec of graph) {
+    if (ids.has(spec.task_id)) throw new Error("duplicate task id '" + spec.task_id + "'")
+    ids.add(spec.task_id)
+  }
+  for (const spec of graph) {
+    for (const dependency of spec.depends_on) {
+      if (dependency === spec.task_id) throw new Error("task '" + spec.task_id + "' depends on itself")
+      if (!ids.has(dependency)) throw new Error("task '" + spec.task_id + "' depends on unknown task '" + dependency + "'")
+    }
+  }
+  const color = new Map<string, 0 | 1 | 2>()
+  const visit = (id: string): void => {
+    const state = color.get(id) ?? 0
+    if (state === 1) throw new Error("dependency cycle detected through '" + id + "'")
+    if (state === 2) return
+    color.set(id, 1)
+    for (const dependency of graph.find((spec) => spec.task_id === id)?.depends_on ?? []) visit(dependency)
+    color.set(id, 2)
+  }
+  for (const spec of graph) visit(spec.task_id)
+
   return {
     status: "ready_for_dispatch",
     assignment_id: assignmentID,
@@ -165,6 +209,8 @@ export function validateWorkPackage(
     expected_outputs: expectedOutputs,
     acceptance_criteria: acceptanceCriteria,
     verification_agent: verificationAgent,
+    depends_on: dependsOn,
+    max_attempts: maxAttempts,
     preflight: {
       capability_registered: true,
       target_scope_valid: true,
