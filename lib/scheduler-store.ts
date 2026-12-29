@@ -44,6 +44,12 @@ export async function writeScheduler(file: string, state: SchedulerState): Promi
     await unlink(temporary).catch(() => {})
     throw error
   })
+  const dirHandle = await open(dirname(file), "r")
+  try {
+    await dirHandle.sync()
+  } finally {
+    await dirHandle.close().catch(() => {})
+  }
 }
 
 /** Locked read-modify-write. The action must be synchronous and side-effect free. */

@@ -5,12 +5,14 @@ import { parseSliceAuthorization } from "../lib/slice-policy"
 import {
   applyWorkerEvent,
   emptyWorkerRegistry,
+  hasMatchingWorkerResult,
   mergeWorkerRegistries,
   reconcileWorker,
   type ActiveSlice,
   type WorkerRegistry,
 } from "../lib/worker-registry-core"
 import {
+  attachSession,
   awaitVerification,
   clearTaskAskPending,
   clearTaskMcpPending,
@@ -20,6 +22,9 @@ import {
   markWatchdogExpired,
   recordRouteUsage,
   recordTaskActivity,
+  requeueBlockedTask,
+  requestStopAssignment,
+  settleVerification,
   stopAttempt,
 } from "../lib/scheduler-core"
 import { evaluateSchedulerWatchdogs } from "../lib/watchdog"
@@ -28,12 +33,14 @@ import {
   withWorkerRegistryLock,
   writeWorkerRegistry,
 } from "../lib/worker-registry-store"
-import { updateScheduler } from "../lib/scheduler-store"
+import { readScheduler, updateScheduler, writeScheduler } from "../lib/scheduler-store"
 import { recoverInterruptedWorktrees } from "../lib/worktree-manager"
 
 type Loose = Record<string, any>
 const ID = "worker-registry"
 const MAX_RECONCILE = 64
+
+const SAFELY_STOPPED_STATUSES = new Set(["idle", "failed", "interrupted", "deleted"])
 
 function readActiveSlice(root: string): ActiveSlice | null {
   const stateDir = join(root, ".opencode", "state")
@@ -117,13 +124,16 @@ export default Plugin.define({
         const worker = reconciledByID.get(sessionID)
         if (!worker) return assignment
         if (worker.last_event === "startup.reconcile.execution.succeeded") {
+          const validResult = assignment.status === "claimed" && hasMatchingWorkerResult(assignment, sessionID)
           return {
             ...assignment,
-            status: assignment.worker_result ? "ready_for_verification" as const : "blocked" as const,
+            status: validResult ? "ready_for_verification" as const : "blocked" as const,
             updated_at: now,
           }
         }
-        if (["failed", "interrupted", "deleted", "stale"].includes(worker.status)
+        // Only positively confirmed terminal outcomes mark the assignment blocked.
+        // "stale" (failed/missing session lookup) is not proof of termination.
+        if (["failed", "interrupted", "deleted"].includes(worker.status)
           || (assignment.status === "dispatched" && worker.status === "idle")) {
           return { ...assignment, status: "blocked" as const, updated_at: now }
         }
@@ -131,27 +141,308 @@ export default Plugin.define({
       })
       registry = { ...registry, updated_at: now, workers, assignments }
     }
-    // Release scheduler slots for assignments whose child session is terminal.
-    // Execution slots are separate from registry file claims: completing or
-    // blocking here never releases the assignment's reserved files.
+    // Release scheduler slots for assignments whose child session is terminal
+    // and replay interrupted verification verdicts under the deterministic lock
+    // order (worker-registry.json.lock -> scheduler.json.lock).
     try {
       const schedulerFile = join(stateDir, "scheduler.json")
       if (existsSync(schedulerFile)) {
-        await updateScheduler(schedulerFile, (state) => {
-          for (const task of state.tasks) {
-            if (task.status !== "running" || !task.active_attempt?.session_id) continue
-            const assignment = registry.assignments.find((entry) => entry.assignment_id === task.task_id)
-            if (!assignment) continue
-            if (assignment.status === "ready_for_verification") {
-              // Worker slot is released, but dependents stay gated until independent PASS.
-              awaitVerification(state, task.task_id, task.active_attempt.lease_epoch, now)
-            } else if (assignment.status === "completed") {
-              completeAttempt(state, task.task_id, task.active_attempt.lease_epoch, now)
-            } else if (assignment.status === "blocked" || assignment.status === "abandoned") {
-              stopAttempt(state, task.task_id, task.active_attempt.lease_epoch, assignment.status === "blocked" ? "blocked" : "abandoned", "assignment " + assignment.status, now)
+        await withWorkerRegistryLock(file + ".lock", async () => {
+          await withWorkerRegistryLock(schedulerFile + ".lock", async () => {
+            const diskRegistry = await readWorkerRegistry(file, true)
+            const merged = mergeWorkerRegistries(diskRegistry, registry, now)
+            const state = await readScheduler(schedulerFile, true)
+            let changed = false
+            let regChanged = false
+            const updatedAssignments = [...merged.assignments]
+
+            const clearRetryMarker = (assignmentId: string) => {
+              const idx = updatedAssignments.findIndex((entry) => entry.assignment_id === assignmentId)
+              if (idx >= 0 && updatedAssignments[idx].pending_retry_from_lease_epoch !== null) {
+                updatedAssignments[idx] = { ...updatedAssignments[idx], pending_retry_from_lease_epoch: null, updated_at: now }
+                regChanged = true
+              }
             }
-          }
-          return state
+
+            // Dispatch recovery (Instruction 028):
+            // 1) Incomplete reservation: reg=dispatching (no session_id) with dispatch_lease_epoch
+            //    while scheduler is still at pre-dispatch epoch (lease_epoch === expected - 1) and
+            //    has no active attempt -> safe rollback to ready.
+            // 2) Committed session identity: reg=dispatched (with dispatch_session_id and
+            //    dispatch_lease_epoch) while scheduler is running at matching epoch with
+            //    active_attempt.session_id === null -> attach exact session_id so positive-stop
+            //    reconciliation can run.
+            for (const assignment of updatedAssignments) {
+              const dispatchEpoch = assignment.dispatch_lease_epoch
+              if (dispatchEpoch === undefined || dispatchEpoch === null) continue
+              if (!Number.isInteger(dispatchEpoch) || dispatchEpoch < 1) {
+                console.warn("[worker-registry] dispatch replay skipped for", assignment.assignment_id, "malformed dispatch_lease_epoch")
+                continue
+              }
+              const task = state.tasks.find((entry) => entry.task_id === assignment.assignment_id)
+              if (assignment.status === "dispatching" && !assignment.dispatch_session_id) {
+                if (!task) {
+                  console.warn("[worker-registry] dispatch reservation rollback skipped for", assignment.assignment_id, "missing scheduler task")
+                  continue
+                }
+                if (task.lease_epoch === dispatchEpoch - 1 && !task.active_attempt
+                  && (task.status === "ready" || task.status === "pending")) {
+                  const idx = updatedAssignments.findIndex((entry) => entry.assignment_id === assignment.assignment_id)
+                  if (idx >= 0) {
+                    updatedAssignments[idx] = {
+                      ...updatedAssignments[idx],
+                      status: "ready",
+                      dispatch_nonce: null,
+                      dispatch_lease_epoch: null,
+                      dispatch_ambiguous_reason: null,
+                      updated_at: now,
+                    }
+                    regChanged = true
+                  }
+                  continue
+                }
+                if (task.status === "running" && task.lease_epoch === dispatchEpoch && task.active_attempt) {
+                  // Reservation succeeded on both stores; session.create outcome may be unknown.
+                  // Retain dispatching state and scheduler slot (fail closed, never auto-redispatch).
+                  console.warn("[worker-registry] dispatch reservation retained for", assignment.assignment_id, "session.create outcome unknown at epoch", dispatchEpoch)
+                  continue
+                }
+                console.warn("[worker-registry] dispatch reservation conflict for", assignment.assignment_id, "reg_epoch=" + dispatchEpoch + " sched_epoch=" + task.lease_epoch + " sched_status=" + task.status)
+                continue
+              }
+              if (assignment.status === "dispatched" && assignment.dispatch_session_id) {
+                if (!task) {
+                  console.warn("[worker-registry] dispatch attach skipped for", assignment.assignment_id, "missing scheduler task")
+                  continue
+                }
+                if (task.lease_epoch !== dispatchEpoch) {
+                  console.warn("[worker-registry] dispatch attach skipped for", assignment.assignment_id, "epoch mismatch reg=" + dispatchEpoch + " sched=" + task.lease_epoch)
+                  continue
+                }
+                if (task.status === "running" && task.active_attempt) {
+                  if (task.active_attempt.session_id === assignment.dispatch_session_id) {
+                    continue // Already attached (idempotent).
+                  }
+                  if (task.active_attempt.session_id) {
+                    console.warn("[worker-registry] dispatch attach conflict for", assignment.assignment_id, "active session=" + task.active_attempt.session_id + " vs reg=" + assignment.dispatch_session_id)
+                    continue
+                  }
+                  attachSession(state, task.task_id, dispatchEpoch, assignment.dispatch_session_id, now)
+                  changed = true
+                }
+              }
+            }
+
+            // First replay any pending durable retry markers (Cases A–D).
+            for (const assignment of updatedAssignments) {
+              const marker = assignment.pending_retry_from_lease_epoch
+              if (marker === undefined || marker === null) continue
+              if (!Number.isInteger(marker) || marker < 1) {
+                console.warn("[worker-registry] retry replay skipped for", assignment.assignment_id, "malformed marker")
+                continue
+              }
+              const task = state.tasks.find((entry) => entry.task_id === assignment.assignment_id)
+              if (!task) {
+                console.warn("[worker-registry] retry replay skipped for", assignment.assignment_id, "missing scheduler task")
+                continue
+              }
+              // Case C: newer attempt already exists -> clear obsolete marker without mutating newer attempt.
+              if (task.lease_epoch > marker) {
+                clearRetryMarker(assignment.assignment_id)
+                continue
+              }
+              // Case D: scheduler epoch lower than marker -> conflict, preserve both states.
+              if (task.lease_epoch < marker) {
+                console.warn("[worker-registry] retry replay skipped for", assignment.assignment_id, "scheduler epoch lower than marker", task.lease_epoch, "<", marker)
+                continue
+              }
+              // Case B: scheduler requeue already succeeded at the same epoch.
+              if (assignment.status === "ready" && (task.status === "ready" || task.status === "pending")) {
+                clearRetryMarker(assignment.assignment_id)
+                continue
+              }
+              // Case A: registry ready, scheduler still blocked at exact marker epoch -> replay requeue.
+              if (assignment.status === "ready" && task.status === "blocked") {
+                const reason = assignment.close_reason?.startsWith("retry: ") ? assignment.close_reason : "retry: startup replay"
+                requeueBlockedTask(state, task.task_id, reason, now)
+                changed = true
+                clearRetryMarker(assignment.assignment_id)
+                continue
+              }
+              console.warn("[worker-registry] retry replay skipped for", assignment.assignment_id, "incompatible state reg=" + assignment.status + " sched=" + task.status)
+            }
+
+            const clearAbandonMarker = (assignmentId: string) => {
+              const idx = updatedAssignments.findIndex((entry) => entry.assignment_id === assignmentId)
+              if (idx >= 0 && updatedAssignments[idx].pending_abandon_from_lease_epoch !== null) {
+                updatedAssignments[idx] = { ...updatedAssignments[idx], pending_abandon_from_lease_epoch: null, updated_at: now }
+                regChanged = true
+              }
+            }
+
+            // Replay any pending durable abandonment markers (Cases A–F).
+            for (const assignment of updatedAssignments) {
+              const marker = assignment.pending_abandon_from_lease_epoch
+              if (marker === undefined || marker === null) continue
+              if (!Number.isInteger(marker) || marker < 0) {
+                console.warn("[worker-registry] abandon replay skipped for", assignment.assignment_id, "malformed marker")
+                continue
+              }
+              if (assignment.status !== "abandoned") {
+                console.warn("[worker-registry] abandon replay skipped for", assignment.assignment_id, "assignment status=" + assignment.status)
+                continue
+              }
+              const task = state.tasks.find((entry) => entry.task_id === assignment.assignment_id)
+              if (!task) {
+                console.warn("[worker-registry] abandon replay skipped for", assignment.assignment_id, "missing scheduler task")
+                continue
+              }
+              // Case A: scheduler already terminal abandoned with no active attempt -> idempotent cleanup.
+              if (task.status === "abandoned" && !task.active_attempt) {
+                clearAbandonMarker(assignment.assignment_id)
+                continue
+              }
+              if (task.active_attempt && task.active_attempt.lease_epoch !== task.lease_epoch) {
+                console.warn("[worker-registry] abandon replay skipped for", assignment.assignment_id, "lease epoch conflict")
+                continue
+              }
+              // Case E: newer scheduler epoch does NOT prove abandonment was superseded.
+              if (task.lease_epoch > marker) {
+                console.warn("[worker-registry] abandon replay conflict for", assignment.assignment_id, "scheduler epoch newer than marker", task.lease_epoch, ">", marker)
+                continue
+              }
+              // Case F: older epoch -> fail closed, preserve both states.
+              if (task.lease_epoch < marker) {
+                console.warn("[worker-registry] abandon replay skipped for", assignment.assignment_id, "scheduler epoch lower than marker", task.lease_epoch, "<", marker)
+                continue
+              }
+              // Case B: matching epoch, no active attempt, compatible nonterminal state.
+              if (!task.active_attempt && (task.status === "ready" || task.status === "pending" || task.status === "blocked" || task.status === "awaiting_verification")) {
+                const reason = assignment.close_reason ? "abandoned: " + assignment.close_reason : "abandoned: startup replay"
+                if (task.status === "blocked") {
+                  task.status = "abandoned"
+                  task.reason = reason
+                } else {
+                  requestStopAssignment(state, task.task_id, marker, "abandoned", reason, now)
+                }
+                changed = true
+                clearAbandonMarker(assignment.assignment_id)
+                continue
+              }
+              // Case C / D: active running attempt.
+              if (task.status === "running" && task.active_attempt) {
+                // Case D: active attempt without session_id -> never infer non-execution.
+                if (!task.active_attempt.session_id) {
+                  console.warn("[worker-registry] abandon replay retained slot for", assignment.assignment_id, "active attempt has no session_id")
+                  continue
+                }
+                const reason = assignment.close_reason ? "abandoned: " + assignment.close_reason : "abandoned: startup replay"
+                const worker = merged.workers.find((entry) => entry.session_id === task.active_attempt!.session_id)
+                const safelyStopped = worker !== undefined && SAFELY_STOPPED_STATUSES.has(worker.status)
+                if (safelyStopped) {
+                  stopAttempt(state, task.task_id, task.active_attempt.lease_epoch, "abandoned", "assignment abandoned (worker " + worker.status + ")", now)
+                  changed = true
+                  clearAbandonMarker(assignment.assignment_id)
+                } else if (!task.active_attempt.stop_requested_at || task.active_attempt.stop_disposition !== "abandoned") {
+                  requestStopAssignment(state, task.task_id, marker, "abandoned", reason, now)
+                  changed = true
+                }
+                continue
+              }
+              console.warn("[worker-registry] abandon replay skipped for", assignment.assignment_id, "incompatible scheduler status=" + task.status)
+            }
+
+            for (const task of state.tasks) {
+              const assignment = updatedAssignments.find((entry) => entry.assignment_id === task.task_id)
+              if (!assignment) continue
+
+              // Interrupted verification replay: only when registry carries an
+              // explicit verification outcome AND immutable (session_id, lease_epoch)
+              // identity matching the current registry and scheduler state.
+              if (assignment.verification_outcome === "pass" || assignment.verification_outcome === "fail") {
+                const expectedOutcomeStatus = assignment.verification_outcome === "pass" ? "completed" : "blocked"
+                if (assignment.status !== expectedOutcomeStatus) {
+                  console.warn("[worker-registry] verification replay skipped for", task.task_id, "outcome/status mismatch")
+                  continue
+                }
+                if (task.status === expectedOutcomeStatus) continue
+                const verifiedSession = assignment.verified_worker_session_id
+                const verifiedEpoch = assignment.verified_lease_epoch
+                if (!verifiedSession || !Number.isInteger(verifiedEpoch)) {
+                  console.warn("[worker-registry] verification replay skipped for", task.task_id, "missing verified identity fields")
+                  continue
+                }
+                if (assignment.claimed_session_id !== verifiedSession || !hasMatchingWorkerResult(assignment, verifiedSession)) {
+                  console.warn("[worker-registry] verification replay skipped for", task.task_id, "worker session or result provenance mismatch")
+                  continue
+                }
+                const currentEpoch = task.status === "running" && task.active_attempt
+                  ? task.active_attempt.lease_epoch
+                  : task.lease_epoch
+                if (currentEpoch !== verifiedEpoch) {
+                  console.warn("[worker-registry] verification replay skipped for", task.task_id, "stale lease epoch", verifiedEpoch, "vs", currentEpoch)
+                  continue
+                }
+                if (task.status === "awaiting_verification") {
+                  settleVerification(
+                    state,
+                    task.task_id,
+                    assignment.verification_outcome === "pass",
+                    "replayed verification " + assignment.verification_outcome.toUpperCase() + " recorded",
+                    now,
+                    verifiedEpoch,
+                  )
+                  changed = true
+                  continue
+                }
+                if (task.status === "running" && task.active_attempt?.session_id === verifiedSession) {
+                  settleVerification(
+                    state,
+                    task.task_id,
+                    assignment.verification_outcome === "pass",
+                    "replayed verification " + assignment.verification_outcome.toUpperCase() + " recorded",
+                    now,
+                    verifiedEpoch,
+                  )
+                  changed = true
+                  continue
+                }
+                console.warn("[worker-registry] verification replay skipped for", task.task_id, "incompatible scheduler status=" + task.status)
+                continue
+              }
+
+              if (task.status !== "running" || !task.active_attempt?.session_id) continue
+              // Require positive stop evidence for the exact session ID bound to
+              // this active attempt before releasing any scheduler slot. Assignment
+              // status ("blocked"/"abandoned") alone is never proof of termination.
+              const worker = merged.workers.find((entry) => entry.session_id === task.active_attempt!.session_id)
+              const safelyStopped = worker !== undefined && SAFELY_STOPPED_STATUSES.has(worker.status)
+              if (!safelyStopped) continue
+              if (assignment.status === "ready_for_verification") {
+                // Worker slot is released, but dependents stay gated until independent PASS.
+                awaitVerification(state, task.task_id, task.active_attempt.lease_epoch, now)
+                changed = true
+              } else if (assignment.status === "completed") {
+                completeAttempt(state, task.task_id, task.active_attempt.lease_epoch, now)
+                changed = true
+              } else if (assignment.status === "blocked" || assignment.status === "abandoned") {
+                stopAttempt(state, task.task_id, task.active_attempt.lease_epoch, assignment.status === "blocked" ? "blocked" : "abandoned", "assignment " + assignment.status + " (worker " + worker.status + ")", now)
+                changed = true
+                if (assignment.status === "abandoned") clearAbandonMarker(assignment.assignment_id)
+              } else if (task.active_attempt.stop_requested_at) {
+                stopAttempt(state, task.task_id, task.active_attempt.lease_epoch, task.active_attempt.stop_disposition ?? "blocked", task.active_attempt.stop_reason ?? "worker " + worker.status, now)
+                changed = true
+              }
+            }
+
+            if (changed) await writeScheduler(schedulerFile, state)
+            if (regChanged) {
+              registry = { ...merged, updated_at: now, assignments: updatedAssignments }
+              await writeWorkerRegistry(file, registry)
+            } else {
+              registry = merged
+            }
+          })
         })
       }
     } catch (error) {
@@ -287,20 +578,41 @@ export default Plugin.define({
             const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
             if (sessionID) {
               try {
-                await updateScheduler(schedulerFile, (state) => {
-                  for (const task of state.tasks) {
-                    if (task.status !== "running" || task.active_attempt?.session_id !== sessionID) continue
-                    const assignment = registry.assignments.find((entry) => entry.assignment_id === task.task_id)
-                    if (!assignment) continue
-                    if (assignment.status === "ready_for_verification") {
-                      awaitVerification(state, task.task_id, task.active_attempt.lease_epoch, eventNow)
-                    } else if (assignment.status === "completed") {
-                      completeAttempt(state, task.task_id, task.active_attempt.lease_epoch, eventNow)
-                    } else if (assignment.status === "blocked" || assignment.status === "abandoned") {
-                      stopAttempt(state, task.task_id, task.active_attempt.lease_epoch, assignment.status, "assignment " + assignment.status, eventNow)
+                await withWorkerRegistryLock(file + ".lock", async () => {
+                  await withWorkerRegistryLock(schedulerFile + ".lock", async () => {
+                    const disk = await readWorkerRegistry(file, true)
+                    const mergedReg = mergeWorkerRegistries(disk, registry, eventNow)
+                    const state = await readScheduler(schedulerFile, true)
+                    let schedChanged = false
+                    let regChanged = false
+                    const nextAssignments = [...mergedReg.assignments]
+                    for (const task of state.tasks) {
+                      if (task.status !== "running" || task.active_attempt?.session_id !== sessionID) continue
+                      const idx = nextAssignments.findIndex((entry) => entry.assignment_id === task.task_id)
+                      if (idx < 0) continue
+                      const assignment = nextAssignments[idx]
+                      if (assignment.status === "ready_for_verification") {
+                        awaitVerification(state, task.task_id, task.active_attempt.lease_epoch, eventNow)
+                        schedChanged = true
+                      } else if (assignment.status === "completed") {
+                        completeAttempt(state, task.task_id, task.active_attempt.lease_epoch, eventNow)
+                        schedChanged = true
+                      } else if (assignment.status === "blocked" || assignment.status === "abandoned") {
+                        stopAttempt(state, task.task_id, task.active_attempt.lease_epoch, assignment.status, "assignment " + assignment.status, eventNow)
+                        schedChanged = true
+                        if (assignment.status === "abandoned" && assignment.pending_abandon_from_lease_epoch !== null) {
+                          nextAssignments[idx] = { ...assignment, pending_abandon_from_lease_epoch: null, updated_at: eventNow }
+                          regChanged = true
+                        }
+                      }
                     }
-                  }
-                  return state
+                    if (schedChanged) await writeScheduler(schedulerFile, state)
+                    if (regChanged) {
+                      const nextRegistry = { ...mergedReg, updated_at: eventNow, assignments: nextAssignments }
+                      await writeWorkerRegistry(file, nextRegistry)
+                      registry = nextRegistry
+                    }
+                  })
                 })
               } catch (error) {
                 console.warn("[worker-registry] scheduler terminal sync failed:", error instanceof Error ? error.message : String(error))

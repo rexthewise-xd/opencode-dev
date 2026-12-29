@@ -49,6 +49,7 @@ export interface WorkPackageRecord {
   attempts?: number
   status: AssignmentStatus
   dispatch_nonce?: string | null
+  dispatch_lease_epoch?: number | null
   dispatch_session_id?: string | null
   dispatch_parent_session_id?: string | null
   dispatch_ambiguous_reason?: string | null
@@ -58,6 +59,10 @@ export interface WorkPackageRecord {
   verification_evidence?: string[]
   verified_by?: string | null
   verified_at?: string | null
+  verified_worker_session_id?: string | null
+  verified_lease_epoch?: number | null
+  pending_retry_from_lease_epoch?: number | null
+  pending_abandon_from_lease_epoch?: number | null
   close_reason?: string | null
   created_at: string
   updated_at: string
@@ -320,9 +325,12 @@ export function dispatchWorkPackage(
  */
 export function beginWorkPackageDispatch(
   current: WorkerRegistry,
-  input: { assignmentID: string; dispatchNonce: string },
+  input: { assignmentID: string; dispatchNonce: string; dispatchLeaseEpoch: number },
   now = new Date().toISOString(),
 ): WorkerRegistry {
+  if (!Number.isInteger(input.dispatchLeaseEpoch) || input.dispatchLeaseEpoch < 1) {
+    throw new Error("dispatchLeaseEpoch must be a positive integer")
+  }
   const assignment = current.assignments.find((entry) => entry.assignment_id === input.assignmentID)
   if (!assignment) throw new Error("dispatch intent references unknown assignment '" + input.assignmentID + "'")
   if (assignment.status !== "ready") {
@@ -334,7 +342,14 @@ export function beginWorkPackageDispatch(
   const nonce = String(input.dispatchNonce ?? "").trim()
   if (!/^[A-Za-z0-9-]{8,80}$/.test(nonce)) throw new Error("dispatch nonce must be 8-80 idempotency characters")
   const assignments = current.assignments.map((entry) => entry.assignment_id === input.assignmentID
-    ? { ...entry, status: "dispatching" as AssignmentStatus, dispatch_nonce: nonce, dispatch_session_id: null, updated_at: now }
+    ? {
+        ...entry,
+        status: "dispatching" as AssignmentStatus,
+        dispatch_nonce: nonce,
+        dispatch_lease_epoch: input.dispatchLeaseEpoch,
+        dispatch_session_id: null,
+        updated_at: now,
+      }
     : entry)
   return { ...current, version: 3, updated_at: now, assignments }
 }
@@ -369,13 +384,19 @@ export function markWorkPackageDispatchAmbiguous(
  */
 export function commitWorkPackageDispatch(
   current: WorkerRegistry,
-  input: { assignmentID: string; dispatchNonce: string; sessionID: string; agent: string; parentSessionID?: string | null },
+  input: { assignmentID: string; dispatchNonce: string; dispatchLeaseEpoch: number; sessionID: string; agent: string; parentSessionID?: string | null },
   now = new Date().toISOString(),
 ): WorkerRegistry {
+  if (!Number.isInteger(input.dispatchLeaseEpoch) || input.dispatchLeaseEpoch < 1) {
+    throw new Error("dispatchLeaseEpoch must be a positive integer")
+  }
   const assignment = current.assignments.find((entry) => entry.assignment_id === input.assignmentID)
   if (!assignment) throw new Error("dispatch commit references unknown assignment '" + input.assignmentID + "'")
   if (assignment.status !== "dispatching" || assignment.dispatch_nonce !== input.dispatchNonce) {
     throw new Error("STALE_DISPATCH_NONCE: assignment '" + input.assignmentID + "' no longer matches this dispatch intent")
+  }
+  if (assignment.dispatch_lease_epoch !== input.dispatchLeaseEpoch) {
+    throw new Error("STALE_LEASE_EPOCH: assignment '" + input.assignmentID + "' expected dispatch lease epoch " + (assignment.dispatch_lease_epoch ?? "none") + ", got " + input.dispatchLeaseEpoch)
   }
   const agent = String(input.agent ?? "").trim().toLowerCase()
   if (assignment.target_agent !== agent) throw new Error("dispatch agent mismatch: package=" + assignment.target_agent + ", requested=" + agent)
@@ -404,13 +425,20 @@ export function commitWorkPackageDispatch(
  */
 export function reconcileWorkPackageDispatch(
   current: WorkerRegistry,
-  input: { assignmentID: string; dispatchNonce: string; provedSessionID?: string | null; actor: string; reason: string },
+  input: { assignmentID: string; dispatchNonce: string; dispatchLeaseEpoch?: number | null; provedSessionID?: string | null; actor: string; reason: string },
   now = new Date().toISOString(),
 ): WorkerRegistry {
   const assignment = current.assignments.find((entry) => entry.assignment_id === input.assignmentID)
   if (!assignment) throw new Error("dispatch reconcile references unknown assignment '" + input.assignmentID + "'")
   if (assignment.status !== "dispatching" || assignment.dispatch_nonce !== input.dispatchNonce) {
     throw new Error("STALE_DISPATCH_NONCE: assignment '" + input.assignmentID + "' no longer matches this dispatch intent")
+  }
+  if (assignment.dispatch_lease_epoch !== undefined && assignment.dispatch_lease_epoch !== null) {
+    if (!Number.isInteger(input.dispatchLeaseEpoch) || input.dispatchLeaseEpoch !== assignment.dispatch_lease_epoch) {
+      throw new Error("STALE_LEASE_EPOCH: assignment '" + input.assignmentID + "' expected dispatch lease epoch " + assignment.dispatch_lease_epoch + ", got " + (input.dispatchLeaseEpoch ?? "none"))
+    }
+  } else if (input.dispatchLeaseEpoch !== undefined && input.dispatchLeaseEpoch !== null) {
+    throw new Error("STALE_LEASE_EPOCH: legacy dispatch intent for '" + input.assignmentID + "' has no persisted dispatch_lease_epoch; refusing epoch-bound reconcile")
   }
   const proved = String(input.provedSessionID ?? "").trim()
   const reason = String(input.reason ?? "").trim()
@@ -601,24 +629,54 @@ export function submitWorkPackageResult(
   return { ...current, version: 3, updated_at: now, assignments }
 }
 
+/**
+ * True only when a persisted worker result exists and was submitted by the
+ * exact session currently claiming the assignment (matching `sessionID` when provided).
+ */
+export function hasMatchingWorkerResult(
+  assignment: Pick<WorkPackageRecord, "worker_result" | "claimed_session_id">,
+  sessionID?: string | null,
+): boolean {
+  if (!assignment.worker_result?.submitted_by) return false
+  if (!assignment.claimed_session_id) return false
+  if (assignment.worker_result.submitted_by !== assignment.claimed_session_id) return false
+  if (sessionID !== undefined && sessionID !== null && assignment.worker_result.submitted_by !== sessionID) return false
+  return true
+}
+
 export function recordWorkPackageVerification(
   current: WorkerRegistry,
   input: {
     assignmentID: string
     agent: string
     sessionID: string
+    expectedWorkerSessionID: string
+    expectedLeaseEpoch: number
     outcome: "pass" | "fail"
     evidence: string[]
   },
   now = new Date().toISOString(),
 ): WorkerRegistry {
+  if (!Number.isInteger(input.expectedLeaseEpoch) || input.expectedLeaseEpoch < 1) {
+    throw new Error("verification expected_lease_epoch must be a positive integer")
+  }
   const assignment = current.assignments.find((entry) => entry.assignment_id === input.assignmentID)
   if (!assignment) throw new Error("verification references unknown assignment '" + input.assignmentID + "'")
   if (assignment.status !== "ready_for_verification") {
     throw new Error("assignment '" + input.assignmentID + "' is not ready for verification (status=" + assignment.status + ")")
   }
+  const expectedWorkerSessionID = String(input.expectedWorkerSessionID ?? "").trim()
+  if (!expectedWorkerSessionID) {
+    throw new Error("verification requires expected_worker_session_id identifying the worker attempt being verified")
+  }
+  if (assignment.claimed_session_id !== expectedWorkerSessionID) {
+    throw new Error("STALE_WORKER_ATTEMPT: assignment '" + input.assignmentID + "' expected worker session '" + expectedWorkerSessionID + "', current claimed_session_id='" + (assignment.claimed_session_id ?? "none") + "'")
+  }
   if (!assignment.worker_result) {
     throw new Error("assignment '" + input.assignmentID + "' has no persisted worker result; verification cannot be recorded")
+  }
+  if (!hasMatchingWorkerResult(assignment, expectedWorkerSessionID)) {
+    throw new Error("assignment '" + input.assignmentID + "' worker result provenance mismatch: submitted_by='" + assignment.worker_result.submitted_by + "', expected='" + expectedWorkerSessionID + "', claimed_session_id='" + (assignment.claimed_session_id ?? "none") + "'")
   }
   const agent = String(input.agent ?? "").trim().toLowerCase()
   const capability = getAgentCapability(agent)
@@ -639,6 +697,8 @@ export function recordWorkPackageVerification(
         verification_evidence: input.evidence.map((value) => value.trim()),
         verified_by: input.sessionID,
         verified_at: now,
+        verified_worker_session_id: expectedWorkerSessionID,
+        verified_lease_epoch: input.expectedLeaseEpoch,
         updated_at: now,
       }
     : entry)
@@ -647,7 +707,7 @@ export function recordWorkPackageVerification(
 
 export function abandonWorkPackage(
   current: WorkerRegistry,
-  input: { assignmentID: string; actor: string; reason: string },
+  input: { assignmentID: string; actor: string; reason: string; abandonFromLeaseEpoch?: number | null },
   now = new Date().toISOString(),
 ): WorkerRegistry {
   const assignment = current.assignments.find((entry) => entry.assignment_id === input.assignmentID)
@@ -681,8 +741,19 @@ export function abandonWorkPackage(
     throw new Error("cannot abandon an assignment while its worker is active")
   }
 
+  if (input.abandonFromLeaseEpoch !== undefined && input.abandonFromLeaseEpoch !== null
+    && (!Number.isInteger(input.abandonFromLeaseEpoch) || input.abandonFromLeaseEpoch < 0)) {
+    throw new Error("abandonFromLeaseEpoch must be a non-negative integer")
+  }
   const assignments = current.assignments.map((entry) => entry.assignment_id === input.assignmentID
-    ? { ...entry, status: "abandoned" as AssignmentStatus, close_reason: reason, updated_at: now }
+    ? {
+        ...entry,
+        status: "abandoned" as AssignmentStatus,
+        dispatch_lease_epoch: input.abandonFromLeaseEpoch === undefined || input.abandonFromLeaseEpoch === null ? entry.dispatch_lease_epoch ?? null : null,
+        pending_abandon_from_lease_epoch: input.abandonFromLeaseEpoch ?? null,
+        close_reason: reason,
+        updated_at: now,
+      }
     : entry)
   return { ...current, version: 3, updated_at: now, assignments }
 }
@@ -702,7 +773,7 @@ function assertSafelyStoppedForControl(current: WorkerRegistry, assignment: Work
 
 export function retryWorkPackage(
   current: WorkerRegistry,
-  input: { assignmentID: string; actor: string; reason: string },
+  input: { assignmentID: string; actor: string; reason: string; retryFromLeaseEpoch?: number | null },
   now = new Date().toISOString(),
 ): WorkerRegistry {
   const assignment = current.assignments.find((entry) => entry.assignment_id === input.assignmentID)
@@ -723,18 +794,28 @@ export function retryWorkPackage(
   if (attempts >= maxAttempts) {
     throw new Error("RETRY_LIMIT_EXCEEDED: assignment '" + input.assignmentID + "' reached max_attempts=" + maxAttempts)
   }
+  if (input.retryFromLeaseEpoch !== undefined && input.retryFromLeaseEpoch !== null
+    && (!Number.isInteger(input.retryFromLeaseEpoch) || input.retryFromLeaseEpoch < 1)) {
+    throw new Error("retryFromLeaseEpoch must be a positive integer")
+  }
   const assignments = current.assignments.map((entry) => entry.assignment_id === input.assignmentID
     ? {
         ...entry,
         status: "ready" as AssignmentStatus,
         attempts: attempts + 1,
         dispatch_nonce: null,
+        dispatch_lease_epoch: null,
         dispatch_session_id: null,
         claimed_session_id: null,
+        worker_result: null,
         verification_outcome: null,
         verification_evidence: [],
         verified_by: null,
         verified_at: null,
+        verified_worker_session_id: null,
+        verified_lease_epoch: null,
+        pending_retry_from_lease_epoch: input.retryFromLeaseEpoch ?? null,
+        pending_abandon_from_lease_epoch: null,
         close_reason: "retry: " + reason,
         updated_at: now,
       }
@@ -744,7 +825,7 @@ export function retryWorkPackage(
 
 export function reassignWorkPackage(
   current: WorkerRegistry,
-  input: { assignmentID: string; actor: string; targetAgent: string; verificationAgent?: string; reason: string },
+  input: { assignmentID: string; actor: string; targetAgent: string; verificationAgent?: string; reason: string; retryFromLeaseEpoch?: number | null },
   now = new Date().toISOString(),
 ): WorkerRegistry {
   const assignment = current.assignments.find((entry) => entry.assignment_id === input.assignmentID)
@@ -777,6 +858,10 @@ export function reassignWorkPackage(
   if (!reason || reason.length > 1_000) throw new Error("reassign reason is required and must be <=1000 characters")
   assertSafelyStoppedForControl(current, assignment, "reassign")
 
+  if (input.retryFromLeaseEpoch !== undefined && input.retryFromLeaseEpoch !== null
+    && (!Number.isInteger(input.retryFromLeaseEpoch) || input.retryFromLeaseEpoch < 1)) {
+    throw new Error("retryFromLeaseEpoch must be a positive integer")
+  }
   const assignments = current.assignments.map((entry) => entry.assignment_id === input.assignmentID
     ? {
         ...entry,
@@ -784,12 +869,18 @@ export function reassignWorkPackage(
         verification_agent: verificationAgent,
         status: "ready" as AssignmentStatus,
         dispatch_nonce: null,
+        dispatch_lease_epoch: null,
         dispatch_session_id: null,
         claimed_session_id: null,
+        worker_result: null,
         verification_outcome: null,
         verification_evidence: [],
         verified_by: null,
         verified_at: null,
+        verified_worker_session_id: null,
+        verified_lease_epoch: null,
+        pending_retry_from_lease_epoch: input.retryFromLeaseEpoch ?? null,
+        pending_abandon_from_lease_epoch: null,
         close_reason: "reassigned: " + reason,
         updated_at: now,
       }
@@ -943,8 +1034,9 @@ export function applyWorkerEvent(
     const isDispatchedSession = assignment?.status === "dispatched" && assignment.dispatch_session_id === sessionID
     const outputComplete = worker?.last_assistant_finish === "stop"
       && worker.last_assistant_text_nonempty === true
+    const validResult = assignment ? hasMatchingWorkerResult(assignment, sessionID) : false
     const targetStatus: AssignmentStatus = type === "session.execution.succeeded"
-      ? assignment?.worker_result && outputComplete ? "ready_for_verification" : "blocked"
+      ? validResult && outputComplete ? "ready_for_verification" : "blocked"
       : "blocked"
     if (assignment && (isClaimedSession || isDispatchedSession)) {
       assignments = assignments.map((entry) => entry.assignment_id === assignment.assignment_id
@@ -953,7 +1045,7 @@ export function applyWorkerEvent(
             status: targetStatus,
             close_reason: targetStatus === "blocked"
               ? entry.close_reason ?? (type === "session.execution.succeeded"
-                  ? !entry.worker_result ? "Worker completed without a persisted structured result"
+                  ? !hasMatchingWorkerResult(entry, sessionID) ? "Worker completed without a persisted structured result from the current session"
                     : "Worker completed without a non-empty final assistant response"
                   : "Worker session ended without successful completion")
               : entry.close_reason,
@@ -1064,6 +1156,11 @@ export function normalizeWorkerRegistry(value: unknown, now = new Date().toISOSt
       depends_on: Array.isArray(assignment.depends_on) ? assignment.depends_on.filter((id: any) => typeof id === "string") : [],
       attempts: Number.isInteger(assignment.attempts) ? assignment.attempts : 0,
       max_attempts: Number.isInteger(assignment.max_attempts) ? assignment.max_attempts : 3,
+      verified_worker_session_id: typeof assignment.verified_worker_session_id === "string" ? assignment.verified_worker_session_id : null,
+      verified_lease_epoch: Number.isInteger(assignment.verified_lease_epoch) && assignment.verified_lease_epoch >= 1 ? assignment.verified_lease_epoch : null,
+      pending_retry_from_lease_epoch: Number.isInteger(assignment.pending_retry_from_lease_epoch) && assignment.pending_retry_from_lease_epoch >= 1 ? assignment.pending_retry_from_lease_epoch : null,
+      pending_abandon_from_lease_epoch: Number.isInteger(assignment.pending_abandon_from_lease_epoch) && assignment.pending_abandon_from_lease_epoch >= 0 ? assignment.pending_abandon_from_lease_epoch : null,
+      dispatch_lease_epoch: Number.isInteger(assignment.dispatch_lease_epoch) && assignment.dispatch_lease_epoch >= 1 ? assignment.dispatch_lease_epoch : null,
     })) as WorkPackageRecord[])
 
   const registry: WorkerRegistry = {

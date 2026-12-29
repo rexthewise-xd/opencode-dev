@@ -98,6 +98,9 @@ test("guarded controls obey lifecycle rules and never claim session termination"
       verification_agent: "verifier",
     }, now)
     await writeWorkerRegistry(join(root, ".opencode", "state", "worker-registry.json"), reg)
+    let sched = emptyScheduler({ total_slots: 4, reserved: { coordinator: 0, verifier: 1, recovery: 1 } }, now)
+    sched = addTasks(sched, [{ task_id: "task-ctrl-1", depends_on: [], role: "worker", slots: 1, priority: 0 }], now)
+    await writeScheduler(join(root, ".opencode", "state", "scheduler.json"), sched)
 
     // request_verification on a `ready` assignment must fail lifecycle rule.
     await expect(executeGuardedControl({
@@ -184,7 +187,10 @@ test("cancel, retry, and reassign guarded controls enforce lifecycle and capabil
     await writeWorkerRegistry(join(root, ".opencode", "state", "worker-registry.json"), reg)
 
     let sched = emptyScheduler({ total_slots: 4, reserved: { coordinator: 0, verifier: 1, recovery: 1 } }, now)
-    sched = addTasks(sched, [{ task_id: "task-retry-1", depends_on: [], role: "worker", slots: 1, priority: 0 }], now)
+    sched = addTasks(sched, [
+      { task_id: "task-retry-1", depends_on: [], role: "worker", slots: 1, priority: 0 },
+      { task_id: "task-cancel-1", depends_on: [], role: "worker", slots: 1, priority: 0 },
+    ], now)
     schedule(sched, now)
     sched.tasks[0].status = "blocked"
     sched.tasks[0].active_attempt = null
@@ -320,6 +326,101 @@ test("cancel_assignment and abandon_assignment retain live slot until terminatio
     expect(task?.status).toBe("running")
     expect(task?.active_attempt?.stop_requested_at).toBeTruthy()
     expect(task?.active_attempt?.stop_disposition).toBe("abandoned")
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test("retry_assignment does not mutate registry when scheduler cannot requeue (Case B)", async () => {
+  const { readFile } = await import("node:fs/promises")
+  const root = await mkdtemp(join(tmpdir(), "ops-retry-caseb-"))
+  try {
+    await mkdir(join(root, ".opencode", "state"), { recursive: true })
+    const regFile = join(root, ".opencode", "state", "worker-registry.json")
+    const schedFile = join(root, ".opencode", "state", "scheduler.json")
+
+    let reg = registerWorkPackage(emptyWorkerRegistry(now), {
+      assignment_id: "task-caseb",
+      target_agent: "coder",
+      objective: "Case B",
+      slice_id: "slice-1",
+      input_paths: [],
+      writable_paths: ["src/a.rs"],
+      expected_outputs: ["a.rs"],
+      acceptance_criteria: ["ok"],
+      verification_agent: "verifier",
+    }, now)
+    reg = dispatchWorkPackage(reg, { assignmentID: "task-caseb", agent: "coder", sessionID: "sess-b" }, now)
+    reg = failWorkPackageDispatch(reg, { assignmentID: "task-caseb", sessionID: "sess-b", reason: "fail" }, now)
+    reg = applyWorkerEvent(reg, { type: "session.execution.failed", data: { sessionID: "sess-b" } }, null, now)
+    await writeWorkerRegistry(regFile, reg)
+    const beforeRegBytes = await readFile(regFile, "utf8")
+
+    const sched = emptyScheduler({ total_slots: 4, reserved: { coordinator: 0, verifier: 1, recovery: 1 } }, now)
+    addTasks(sched, [{ task_id: "task-caseb", depends_on: [], role: "worker", slots: 1, priority: 0 }], now)
+    schedule(sched, now)
+    // Stuck in awaiting_verification — cannot be requeued.
+    sched.tasks[0].status = "awaiting_verification"
+    sched.tasks[0].active_attempt = null
+    await writeScheduler(schedFile, sched)
+    const beforeSchedBytes = await readFile(schedFile, "utf8")
+
+    await expect(executeGuardedControl({
+      workspaceRoot: root,
+      action: "retry_assignment",
+      assignmentId: "task-caseb",
+      actor: "orchestrator",
+      reason: "retry on awaiting_verification",
+    })).rejects.toThrow("cannot requeue task 'task-caseb' in status=awaiting_verification")
+
+    expect(await readFile(regFile, "utf8")).toBe(beforeRegBytes)
+    expect(await readFile(schedFile, "utf8")).toBe(beforeSchedBytes)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test("retry_assignment does not mutate scheduler when worker is still active", async () => {
+  const { readFile } = await import("node:fs/promises")
+  const root = await mkdtemp(join(tmpdir(), "ops-retry-active-"))
+  try {
+    await mkdir(join(root, ".opencode", "state"), { recursive: true })
+    const regFile = join(root, ".opencode", "state", "worker-registry.json")
+    const schedFile = join(root, ".opencode", "state", "scheduler.json")
+
+    let reg = registerWorkPackage(emptyWorkerRegistry(now), {
+      assignment_id: "task-active",
+      target_agent: "coder",
+      objective: "Active worker",
+      slice_id: "slice-1",
+      input_paths: [],
+      writable_paths: ["src/a.rs"],
+      expected_outputs: ["a.rs"],
+      acceptance_criteria: ["ok"],
+      verification_agent: "verifier",
+    }, now)
+    reg = dispatchWorkPackage(reg, { assignmentID: "task-active", agent: "coder", sessionID: "sess-a" }, now)
+    reg = applyWorkerEvent(reg, { type: "session.step.started", data: { sessionID: "sess-a", agent: "coder" } }, null, now)
+    reg = failWorkPackageDispatch(reg, { assignmentID: "task-active", sessionID: "sess-a", reason: "fail" }, now)
+    await writeWorkerRegistry(regFile, reg)
+    const beforeRegBytes = await readFile(regFile, "utf8")
+
+    const sched = emptyScheduler({ total_slots: 4, reserved: { coordinator: 0, verifier: 1, recovery: 1 } }, now)
+    addTasks(sched, [{ task_id: "task-active", depends_on: [], role: "worker", slots: 1, priority: 0 }], now)
+    sched.tasks[0].status = "blocked"
+    await writeScheduler(schedFile, sched)
+    const beforeSchedBytes = await readFile(schedFile, "utf8")
+
+    await expect(executeGuardedControl({
+      workspaceRoot: root,
+      action: "retry_assignment",
+      assignmentId: "task-active",
+      actor: "orchestrator",
+      reason: "retry while active",
+    })).rejects.toThrow("active or unknown")
+
+    expect(await readFile(regFile, "utf8")).toBe(beforeRegBytes)
+    expect(await readFile(schedFile, "utf8")).toBe(beforeSchedBytes)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

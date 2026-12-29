@@ -21,7 +21,7 @@ jobs:
       - name: Run observability & telemetry test suite
         run: bun test observability/tests
       - name: Bundle v2 plugins
-        run: bun build plugins/*.ts --outdir node_modules/.cache/ci-build
+        run: bun build plugins/*.ts --target bun --outdir node_modules/.cache/ci-build
       - name: Audit repository for secrets & runtime artifacts
         run: bun scripts/repo-audit.ts --respect-gitignore
       - name: Check diff hygiene

@@ -14,9 +14,9 @@ import { join, resolve } from "node:path"
 import { AGENT_CAPABILITIES, getAgentCapability } from "./agent-capabilities"
 import { readProvidersRegistry } from "./provider-registry"
 import { pauseAdmission, readyQueue, requestStopAssignment, requeueBlockedTask, routeCapacityPressure, runningSlots, schedule, type SchedulerState } from "./scheduler-core"
-import { readScheduler, updateScheduler } from "./scheduler-store"
+import { readScheduler, updateScheduler, writeScheduler } from "./scheduler-store"
 import { abandonWorkPackage, reassignWorkPackage, retryWorkPackage, type WorkerRegistry } from "./worker-registry-core"
-import { readWorkerRegistry, updateWorkerRegistry } from "./worker-registry-store"
+import { readWorkerRegistry, updateWorkerRegistry, withWorkerRegistryLock, writeWorkerRegistry } from "./worker-registry-store"
 import { readWorktreeRegistry, type WorktreeRegistry } from "./worktree-manager"
 
 export interface OperationalSnapshot {
@@ -238,6 +238,39 @@ export interface GuardedControlResult {
  * Guarded operational control: obeys lifecycle rules and never implies that
  * scheduler/registry state transitions terminate a live worker session.
  */
+function canonicalTaskLeaseEpoch(task: SchedulerState["tasks"][number]): number {
+  if (task.active_attempt && task.active_attempt.lease_epoch !== task.lease_epoch) {
+    throw new Error("LEASE_EPOCH_CONFLICT: task '" + task.task_id + "' lease_epoch=" + task.lease_epoch + " disagrees with active_attempt.lease_epoch=" + task.active_attempt.lease_epoch)
+  }
+  return task.lease_epoch
+}
+
+function applyAbandonSchedulerTransition(
+  state: SchedulerState,
+  assignmentId: string,
+  expectedEpoch: number,
+  reason: string,
+): { pending_stop: boolean; terminal: boolean } {
+  const task = state.tasks.find((t) => t.task_id === assignmentId)
+  if (!task) {
+    throw new Error("MISSING_SCHEDULER_TASK: scheduler task '" + assignmentId + "' does not exist")
+  }
+  canonicalTaskLeaseEpoch(task)
+  if (task.status === "abandoned" && !task.active_attempt) {
+    return { pending_stop: false, terminal: true }
+  }
+  if (task.status === "blocked") {
+    if (task.lease_epoch !== expectedEpoch) {
+      throw new Error("STALE_LEASE_EPOCH: task '" + assignmentId + "' lease epoch " + expectedEpoch + " is no longer current")
+    }
+    task.status = "abandoned"
+    task.reason = reason
+    return { pending_stop: false, terminal: true }
+  }
+  const res = requestStopAssignment(state, assignmentId, expectedEpoch, "abandoned", reason)
+  return { pending_stop: res.pending_stop, terminal: !res.pending_stop && task.status === "abandoned" && !task.active_attempt }
+}
+
 export async function executeGuardedControl(input: {
   workspaceRoot: string
   action: GuardedControlAction
@@ -270,50 +303,125 @@ export async function executeGuardedControl(input: {
     }
   }
 
-  if (input.action === "cancel_assignment") {
-    const currentReg = await readWorkerRegistry(registryFile, true)
-    const target = currentReg.assignments.find((a) => a.assignment_id === input.assignmentId)
-    if (!target) throw new Error("cannot cancel unknown assignment '" + input.assignmentId + "'")
-    if (target.status !== "ready" && target.status !== "dispatching") {
-      throw new Error("cancel_assignment is only valid pre-claim (ready/dispatching); current status=" + target.status)
+function canonicalTaskLeaseEpoch(task: SchedulerState["tasks"][number]): number {
+  if (task.active_attempt && task.active_attempt.lease_epoch !== task.lease_epoch) {
+    throw new Error("LEASE_EPOCH_CONFLICT: task '" + task.task_id + "' lease_epoch=" + task.lease_epoch + " disagrees with active_attempt.lease_epoch=" + task.active_attempt.lease_epoch)
+  }
+  return task.lease_epoch
+}
+
+function isSchedulerTaskTerminalAbandoned(state: SchedulerState, assignmentId: string): boolean {
+  const task = state.tasks.find((t) => t.task_id === assignmentId)
+  return Boolean(task && task.status === "abandoned" && !task.active_attempt)
+}
+
+function applyAbandonSchedulerTransition(
+  state: SchedulerState,
+  assignmentId: string,
+  expectedEpoch: number,
+  reason: string,
+): { pending_stop: boolean; terminal: boolean } {
+  const task = state.tasks.find((t) => t.task_id === assignmentId)
+  if (!task) {
+    throw new Error("MISSING_SCHEDULER_TASK: scheduler task '" + assignmentId + "' does not exist")
+  }
+  canonicalTaskLeaseEpoch(task)
+  if (task.status === "abandoned" && !task.active_attempt) {
+    return { pending_stop: false, terminal: true }
+  }
+  if (task.status === "blocked") {
+    if (task.lease_epoch !== expectedEpoch) {
+      throw new Error("STALE_LEASE_EPOCH: task '" + assignmentId + "' lease epoch " + expectedEpoch + " is no longer current")
     }
-    const nextReg = await updateWorkerRegistry(registryFile, (current) =>
-      abandonWorkPackage(current, {
-        assignmentID: input.assignmentId,
-        actor: input.actor,
-        reason: "cancelled: " + input.reason,
-      }),
-    )
-    const updated = nextReg.assignments.find((a) => a.assignment_id === input.assignmentId)
-    let pendingStop = false
-    await updateScheduler(schedulerFile, (state) => {
-      const task = state.tasks.find((t) => t.task_id === input.assignmentId)
-      const expectedEpoch = task?.active_attempt?.lease_epoch ?? null
-      const res = requestStopAssignment(state, input.assignmentId, expectedEpoch, "abandoned", "guarded control cancel: " + input.reason)
-      pendingStop = res.pending_stop
-      return state
+    task.status = "abandoned"
+    task.reason = reason
+    return { pending_stop: false, terminal: true }
+  }
+  const res = requestStopAssignment(state, assignmentId, expectedEpoch, "abandoned", reason)
+  return { pending_stop: res.pending_stop, terminal: !res.pending_stop && task.status === "abandoned" && !task.active_attempt }
+}
+
+  if (input.action === "cancel_assignment") {
+    const result = await withWorkerRegistryLock(registryFile + ".lock", async () => {
+      return withWorkerRegistryLock(schedulerFile + ".lock", async () => {
+        const currentReg = await readWorkerRegistry(registryFile, false)
+        const currentSched = await readScheduler(schedulerFile, true)
+        const target = currentReg.assignments.find((a) => a.assignment_id === input.assignmentId)
+        if (!target) throw new Error("cannot cancel unknown assignment '" + input.assignmentId + "'")
+        if (target.status !== "ready" && target.status !== "dispatching") {
+          throw new Error("cancel_assignment is only valid pre-claim (ready/dispatching); current status=" + target.status)
+        }
+        const task = currentSched.tasks.find((t) => t.task_id === input.assignmentId)
+        if (!task) {
+          throw new Error("MISSING_SCHEDULER_TASK: scheduler task '" + input.assignmentId + "' does not exist")
+        }
+        const fromEpoch = canonicalTaskLeaseEpoch(task)
+        const nextReg = abandonWorkPackage(currentReg, {
+          assignmentID: input.assignmentId,
+          actor: input.actor,
+          reason: "cancelled: " + input.reason,
+          abandonFromLeaseEpoch: fromEpoch,
+        })
+        const schedRes = applyAbandonSchedulerTransition(currentSched, input.assignmentId, fromEpoch, "guarded control cancel: " + input.reason)
+        await writeWorkerRegistry(registryFile, nextReg)
+        await writeScheduler(schedulerFile, currentSched)
+        let finalReg = nextReg
+        if (schedRes.terminal) {
+          finalReg = {
+            ...nextReg,
+            assignments: nextReg.assignments.map((a) =>
+              a.assignment_id === input.assignmentId ? { ...a, pending_abandon_from_lease_epoch: null } : a),
+          }
+          await writeWorkerRegistry(registryFile, finalReg)
+        }
+        return {
+          assignment: finalReg.assignments.find((a) => a.assignment_id === input.assignmentId),
+          pendingStop: schedRes.pending_stop,
+          terminal: schedRes.terminal,
+        }
+      })
     })
     return {
       action: "cancel_assignment",
       assignment_id: input.assignmentId,
-      status: updated?.status ?? "unknown",
+      status: result.assignment?.status ?? "unknown",
       active_worker_session_terminated: false,
-      note: pendingStop
+      note: result.pendingStop
         ? "Stop requested for assignment; execution slot remains reserved pending confirmed worker termination. Any running OpenCode session is NOT terminated by this control."
         : "Unclaimed assignment cancelled and scheduler task stopped; any running OpenCode session is NOT terminated by this control.",
     }
   }
 
   if (input.action === "retry_assignment") {
-    const nextReg = await updateWorkerRegistry(registryFile, (current) =>
-      retryWorkPackage(current, {
-        assignmentID: input.assignmentId,
-        actor: input.actor,
-        reason: input.reason,
-      }),
-    )
-    const updated = nextReg.assignments.find((a) => a.assignment_id === input.assignmentId)
-    await updateScheduler(schedulerFile, (state) => requeueBlockedTask(state, input.assignmentId, "retry: " + input.reason))
+    // Deterministic lock order: worker-registry.json.lock -> scheduler.json.lock.
+    // Validate and compute BOTH transitions before writing either store.
+    // Persist registry with pending_retry_from_lease_epoch marker first, then
+    // persist scheduler requeue, then clear the marker so crashes at either
+    // boundary are deterministically recoverable on startup.
+    const updated = await withWorkerRegistryLock(registryFile + ".lock", async () => {
+      return withWorkerRegistryLock(schedulerFile + ".lock", async () => {
+        const currentReg = await readWorkerRegistry(registryFile, false)
+        const currentSched = await readScheduler(schedulerFile, true)
+        const task = currentSched.tasks.find((t) => t.task_id === input.assignmentId)
+        const fromEpoch = task?.lease_epoch ?? null
+        const nextReg = retryWorkPackage(currentReg, {
+          assignmentID: input.assignmentId,
+          actor: input.actor,
+          reason: input.reason,
+          retryFromLeaseEpoch: fromEpoch,
+        })
+        const nextSched = requeueBlockedTask(currentSched, input.assignmentId, "retry: " + input.reason)
+        await writeWorkerRegistry(registryFile, nextReg)
+        await writeScheduler(schedulerFile, nextSched)
+        const clearedReg: WorkerRegistry = {
+          ...nextReg,
+          assignments: nextReg.assignments.map((a) =>
+            a.assignment_id === input.assignmentId ? { ...a, pending_retry_from_lease_epoch: null } : a),
+        }
+        await writeWorkerRegistry(registryFile, clearedReg)
+        return clearedReg.assignments.find((a) => a.assignment_id === input.assignmentId)
+      })
+    })
     return {
       action: "retry_assignment",
       assignment_id: input.assignmentId,
@@ -325,20 +433,43 @@ export async function executeGuardedControl(input: {
 
   if (input.action === "reassign_assignment") {
     if (!input.targetAgent) throw new Error("reassign_assignment requires targetAgent")
-    const nextReg = await updateWorkerRegistry(registryFile, (current) =>
-      reassignWorkPackage(current, {
-        assignmentID: input.assignmentId,
-        actor: input.actor,
-        targetAgent: input.targetAgent!,
-        verificationAgent: input.verificationAgent,
-        reason: input.reason,
-      }),
-    )
-    const updated = nextReg.assignments.find((a) => a.assignment_id === input.assignmentId)
-    await updateScheduler(schedulerFile, (state) => {
-      const task = state.tasks.find((t) => t.task_id === input.assignmentId)
-      if (task?.status === "blocked") requeueBlockedTask(state, input.assignmentId, "reassigned to " + input.targetAgent)
-      return state
+    const updated = await withWorkerRegistryLock(registryFile + ".lock", async () => {
+      return withWorkerRegistryLock(schedulerFile + ".lock", async () => {
+        const currentReg = await readWorkerRegistry(registryFile, false)
+        const currentSched = await readScheduler(schedulerFile, true)
+        const task = currentSched.tasks.find((t) => t.task_id === input.assignmentId)
+        if (!task) {
+          throw new Error("MISSING_SCHEDULER_TASK: scheduler task '" + input.assignmentId + "' does not exist")
+        }
+        canonicalTaskLeaseEpoch(task)
+        const needsRequeue = task.status === "blocked"
+        if (!needsRequeue && task.status !== "ready" && task.status !== "pending") {
+          throw new Error("cannot reassign assignment '" + input.assignmentId + "' while scheduler task is in incompatible status=" + task.status)
+        }
+        const fromEpoch = needsRequeue ? task.lease_epoch : null
+        const nextReg = reassignWorkPackage(currentReg, {
+          assignmentID: input.assignmentId,
+          actor: input.actor,
+          targetAgent: input.targetAgent!,
+          verificationAgent: input.verificationAgent,
+          reason: input.reason,
+          retryFromLeaseEpoch: fromEpoch,
+        })
+        if (needsRequeue) {
+          const nextSched = requeueBlockedTask(currentSched, input.assignmentId, "retry: reassigned to " + input.targetAgent)
+          await writeWorkerRegistry(registryFile, nextReg)
+          await writeScheduler(schedulerFile, nextSched)
+          const clearedReg: WorkerRegistry = {
+            ...nextReg,
+            assignments: nextReg.assignments.map((a) =>
+              a.assignment_id === input.assignmentId ? { ...a, pending_retry_from_lease_epoch: null } : a),
+          }
+          await writeWorkerRegistry(registryFile, clearedReg)
+          return clearedReg.assignments.find((a) => a.assignment_id === input.assignmentId)
+        }
+        await writeWorkerRegistry(registryFile, nextReg)
+        return nextReg.assignments.find((a) => a.assignment_id === input.assignmentId)
+      })
     })
     return {
       action: "reassign_assignment",
@@ -350,28 +481,46 @@ export async function executeGuardedControl(input: {
   }
 
   if (input.action === "abandon_assignment") {
-    const nextReg = await updateWorkerRegistry(registryFile, (current) =>
-      abandonWorkPackage(current, {
-        assignmentID: input.assignmentId,
-        actor: input.actor,
-        reason: input.reason,
-      }),
-    )
-    const updated = nextReg.assignments.find((a) => a.assignment_id === input.assignmentId)
-    let pendingStop = false
-    await updateScheduler(schedulerFile, (state) => {
-      const task = state.tasks.find((t) => t.task_id === input.assignmentId)
-      const expectedEpoch = task?.active_attempt?.lease_epoch ?? null
-      const res = requestStopAssignment(state, input.assignmentId, expectedEpoch, "abandoned", "guarded control abandon: " + input.reason)
-      pendingStop = res.pending_stop
-      return state
+    const result = await withWorkerRegistryLock(registryFile + ".lock", async () => {
+      return withWorkerRegistryLock(schedulerFile + ".lock", async () => {
+        const currentReg = await readWorkerRegistry(registryFile, false)
+        const currentSched = await readScheduler(schedulerFile, true)
+        const task = currentSched.tasks.find((t) => t.task_id === input.assignmentId)
+        if (!task) {
+          throw new Error("MISSING_SCHEDULER_TASK: scheduler task '" + input.assignmentId + "' does not exist")
+        }
+        const fromEpoch = canonicalTaskLeaseEpoch(task)
+        const nextReg = abandonWorkPackage(currentReg, {
+          assignmentID: input.assignmentId,
+          actor: input.actor,
+          reason: input.reason,
+          abandonFromLeaseEpoch: fromEpoch,
+        })
+        const schedRes = applyAbandonSchedulerTransition(currentSched, input.assignmentId, fromEpoch, "guarded control abandon: " + input.reason)
+        await writeWorkerRegistry(registryFile, nextReg)
+        await writeScheduler(schedulerFile, currentSched)
+        let finalReg = nextReg
+        if (schedRes.terminal) {
+          finalReg = {
+            ...nextReg,
+            assignments: nextReg.assignments.map((a) =>
+              a.assignment_id === input.assignmentId ? { ...a, pending_abandon_from_lease_epoch: null } : a),
+          }
+          await writeWorkerRegistry(registryFile, finalReg)
+        }
+        return {
+          assignment: finalReg.assignments.find((a) => a.assignment_id === input.assignmentId),
+          pendingStop: schedRes.pending_stop,
+          terminal: schedRes.terminal,
+        }
+      })
     })
     return {
       action: "abandon_assignment",
       assignment_id: input.assignmentId,
-      status: updated?.status ?? "unknown",
+      status: result.assignment?.status ?? "unknown",
       active_worker_session_terminated: false,
-      note: pendingStop
+      note: result.pendingStop
         ? "Stop requested for assignment; execution slot remains reserved pending confirmed worker termination. Any live OpenCode worker session is NOT terminated by this control."
         : "Assignment abandoned in registry and scheduler slot released; any live OpenCode worker session is NOT terminated by this control.",
     }

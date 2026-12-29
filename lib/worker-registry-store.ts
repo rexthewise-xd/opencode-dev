@@ -1,3 +1,4 @@
+import { dlopen, FFIType } from "bun:ffi"
 import { randomUUID } from "node:crypto"
 import { open, mkdir, chmod, readFile, rename, unlink, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
@@ -67,6 +68,8 @@ export function assertWorkerRegistryShape(value: unknown): asserts value is Reco
       || !assignmentStatuses.has(assignment.status)
       || (assignment.dispatch_session_id !== null && assignment.dispatch_session_id !== undefined && typeof assignment.dispatch_session_id !== "string")
       || (assignment.dispatch_nonce !== undefined && assignment.dispatch_nonce !== null && typeof assignment.dispatch_nonce !== "string")
+      || (assignment.dispatch_lease_epoch !== undefined && assignment.dispatch_lease_epoch !== null
+        && (!Number.isInteger(assignment.dispatch_lease_epoch) || assignment.dispatch_lease_epoch < 1))
       || (assignment.dispatch_ambiguous_reason !== undefined && assignment.dispatch_ambiguous_reason !== null && typeof assignment.dispatch_ambiguous_reason !== "string")
       || (assignment.depends_on !== undefined && (!Array.isArray(assignment.depends_on) || !assignment.depends_on.every((entry: unknown) => typeof entry === "string" && entry.trim())))
       || (assignment.max_attempts !== undefined && (!Number.isInteger(assignment.max_attempts) || assignment.max_attempts < 1 || assignment.max_attempts > 10))
@@ -95,6 +98,13 @@ export function assertWorkerRegistryShape(value: unknown): asserts value is Reco
       || (assignment.verification_evidence !== undefined && (!Array.isArray(assignment.verification_evidence) || !assignment.verification_evidence.every((entry: unknown) => typeof entry === "string")))
       || (assignment.verified_by !== undefined && assignment.verified_by !== null && typeof assignment.verified_by !== "string")
       || (assignment.verified_at !== undefined && assignment.verified_at !== null && typeof assignment.verified_at !== "string")
+      || (assignment.verified_worker_session_id !== undefined && assignment.verified_worker_session_id !== null && typeof assignment.verified_worker_session_id !== "string")
+      || (assignment.verified_lease_epoch !== undefined && assignment.verified_lease_epoch !== null
+        && (!Number.isInteger(assignment.verified_lease_epoch) || assignment.verified_lease_epoch < 1))
+      || (assignment.pending_retry_from_lease_epoch !== undefined && assignment.pending_retry_from_lease_epoch !== null
+        && (!Number.isInteger(assignment.pending_retry_from_lease_epoch) || assignment.pending_retry_from_lease_epoch < 1))
+      || (assignment.pending_abandon_from_lease_epoch !== undefined && assignment.pending_abandon_from_lease_epoch !== null
+        && (!Number.isInteger(assignment.pending_abandon_from_lease_epoch) || assignment.pending_abandon_from_lease_epoch < 0))
       || (assignment.close_reason !== undefined && assignment.close_reason !== null && typeof assignment.close_reason !== "string")
       || typeof assignment.created_at !== "string"
       || typeof assignment.updated_at !== "string") {
@@ -121,33 +131,48 @@ export async function readWorkerRegistry(file: string, allowMissing = false): Pr
   return normalizeWorkerRegistry(parsed)
 }
 
+// Linux kernel-managed advisory lock via flock(2) on a stable inode.
+// Never unlink the lock file on release: all processes must lock the same inode.
+// SIGKILL automatically releases the lock via kernel fd cleanup.
+const LOCK_EX = 2
+const LOCK_NB = 4
+const LOCK_UN = 8
+
+let cachedFlock: ((fd: number, op: number) => number) | null = null
+function getFlock(): (fd: number, op: number) => number {
+  if (cachedFlock) return cachedFlock
+  if (process.platform !== "linux") {
+    throw new Error("kernel flock(2) locking is required and supported on Linux only (platform=" + process.platform + ")")
+  }
+  const libc = dlopen("libc.so.6", {
+    flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+  })
+  cachedFlock = libc.symbols.flock
+  return cachedFlock
+}
+
 export async function withWorkerRegistryLock<T>(lockFile: string, action: () => Promise<T>): Promise<T> {
-  let handle: Awaited<ReturnType<typeof open>> | undefined
-  for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt++) {
-    let candidate: Awaited<ReturnType<typeof open>> | undefined
-    try {
-      candidate = await open(lockFile, "wx", 0o600)
-      await candidate.writeFile(JSON.stringify({ pid: process.pid, created_at: new Date().toISOString() }))
-      await candidate.sync()
-      handle = candidate
-      break
-    } catch (error) {
-      if (candidate) {
-        await candidate.close().catch(() => {})
-        await unlink(lockFile).catch(() => {})
+  const flock = getFlock()
+  await mkdir(dirname(lockFile), { recursive: true, mode: 0o700 })
+  const handle = await open(lockFile, "a+", 0o600)
+  let locked = false
+  try {
+    for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt++) {
+      if (flock(handle.fd, LOCK_EX | LOCK_NB) === 0) {
+        locked = true
+        break
       }
-      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error
       await new Promise((resolve) => setTimeout(resolve, LOCK_DELAY_MS))
     }
-  }
-  if (!handle) {
-    throw new Error("exclusive operation lock timeout; inspect " + lockFile + " and confirm its owner process has exited before manual recovery. The harness will not delete another process's lock automatically.")
-  }
-  try {
+    if (!locked) {
+      throw new Error("exclusive operation lock timeout; live owner holds kernel lock on " + lockFile + ". Lock files are never unlinked or stolen automatically.")
+    }
     return await action()
   } finally {
+    if (locked) {
+      try { flock(handle.fd, LOCK_UN) } catch { /* closing fd also releases flock */ }
+    }
     await handle.close().catch(() => {})
-    await unlink(lockFile).catch(() => {})
   }
 }
 
@@ -156,9 +181,27 @@ export async function writeWorkerRegistry(file: string, registry: WorkerRegistry
   await mkdir(directory, { recursive: true, mode: 0o700 })
   await chmod(directory, 0o700).catch(() => {})
   const temporary = file + ".tmp-" + process.pid + "-" + randomUUID()
-  await writeFile(temporary, JSON.stringify(registry, null, 2) + "\n", { encoding: "utf8", mode: 0o600 })
-  await chmod(temporary, 0o600).catch(() => {})
-  await rename(temporary, file)
+  const handle = await open(temporary, "w", 0o600)
+  try {
+    await handle.writeFile(JSON.stringify(registry, null, 2) + "\n", "utf8")
+    await chmod(temporary, 0o600).catch(() => {})
+    await handle.sync()
+  } catch (error) {
+    await handle.close().catch(() => {})
+    await unlink(temporary).catch(() => {})
+    throw error
+  }
+  await handle.close()
+  await rename(temporary, file).catch(async (error) => {
+    await unlink(temporary).catch(() => {})
+    throw error
+  })
+  const dirHandle = await open(directory, "r")
+  try {
+    await dirHandle.sync()
+  } finally {
+    await dirHandle.close().catch(() => {})
+  }
 }
 
 export async function updateWorkerRegistry(

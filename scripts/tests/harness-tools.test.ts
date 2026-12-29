@@ -348,6 +348,14 @@ test("successful worker completion requires assigned verifier PASS before releas
     await writeWorkerRegistry(registryFile, completed)
     expect(completed.assignments[0].status).toBe("ready_for_verification")
 
+    const { addTasks, attachSession, awaitVerification, emptyScheduler, schedule } = await import("../../lib/scheduler-core")
+    const { writeScheduler } = await import("../../lib/scheduler-store")
+    const sched = addTasks(emptyScheduler(), [{ task_id: "task-verify-tool", depends_on: [], role: "worker", slots: 1, priority: 0 }])
+    schedule(sched)
+    attachSession(sched, "task-verify-tool", 1, env.context.sessionID)
+    awaitVerification(sched, "task-verify-tool", 1)
+    await writeScheduler(join(env.root, ".opencode", "state", "scheduler.json"), sched)
+
     const verifierTools: any = await createHarnessToolHooks({ directory: env.root, worktree: env.root } as any, { configDirectory: env.configDirectory })
     const verifierContext = {
       ...env.context,
@@ -356,6 +364,8 @@ test("successful worker completion requires assigned verifier PASS before releas
     }
     const result = JSON.parse(await verifierTools.tool.harness_record_verification.execute({
       assignment_id: "task-verify-tool",
+      expected_worker_session_id: env.context.sessionID,
+      expected_lease_epoch: 1,
       outcome: "pass",
       evidence: ["cargo nextest: 120 passed", "cargo clippy: clean"],
     }, verifierContext))
@@ -403,10 +413,20 @@ test("verification FAIL remains blocked; Root/Orchestrator must close with an ex
     }, null)
     await writeWorkerRegistry(registryFile, completed)
 
+    const { addTasks, attachSession, awaitVerification, emptyScheduler, schedule } = await import("../../lib/scheduler-core")
+    const { writeScheduler } = await import("../../lib/scheduler-store")
+    const sched = addTasks(emptyScheduler(), [{ task_id: "task-verify-fail-tool", depends_on: [], role: "worker", slots: 1, priority: 0 }])
+    schedule(sched)
+    attachSession(sched, "task-verify-fail-tool", 1, env.context.sessionID)
+    awaitVerification(sched, "task-verify-fail-tool", 1)
+    await writeScheduler(join(env.root, ".opencode", "state", "scheduler.json"), sched)
+
     const verifierTools: any = await createHarnessToolHooks({ directory: env.root, worktree: env.root } as any, { configDirectory: env.configDirectory })
     const verifierContext = { ...env.context, agent: "verifier", sessionID: "verifier-session" }
     const result = JSON.parse(await verifierTools.tool.harness_record_verification.execute({
       assignment_id: "task-verify-fail-tool",
+      expected_worker_session_id: env.context.sessionID,
+      expected_lease_epoch: 1,
       outcome: "fail",
       evidence: ["cargo nextest: one failing assertion"],
     }, verifierContext))
@@ -431,6 +451,8 @@ test("unassigned verifier and non-coordinator cannot close work packages", async
   try {
     await expect(env.hooks.tool.harness_record_verification.execute({
       assignment_id: "missing",
+      expected_worker_session_id: "coder-1",
+      expected_lease_epoch: 1,
       outcome: "pass",
       evidence: ["not allowed"],
     }, env.context)).rejects.toThrow("only a registered Verifier or Reviewer")
@@ -1186,6 +1208,8 @@ test("harness_dispatch_assignment with isolated_worktree launches top-level sess
 
     const verifyRes = JSON.parse(await plugin.tool.harness_record_verification.execute({
       assignment_id: "task-wt-dispatch",
+      expected_worker_session_id: "wt-top-sess-1",
+      expected_lease_epoch: 1,
       outcome: "pass",
       evidence: ["cargo check: pass"],
     }, { ...env.context, agent: "verifier", sessionID: "verifier-wt" }))
@@ -1286,6 +1310,8 @@ test("harness_validate_assignment and dispatch enforce depends_on DAG and unlock
 
     await plugin.tool.harness_record_verification.execute({
       assignment_id: "task-dep-a",
+      expected_worker_session_id: dispA.session_id,
+      expected_lease_epoch: dispA.lease_epoch,
       outcome: "pass",
       evidence: ["cargo check: pass"],
     }, { ...env.context, agent: "verifier", sessionID: "verifier-dep" })
@@ -1341,6 +1367,388 @@ test("harness_dispatch_assignment enforces providers.json route eligibility and 
 
     await expect(plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-route-ok" }, env.context))
       .rejects.toThrow("ROUTE_CAPACITY_EXCEEDED")
+  } finally {
+    await env.cleanup()
+  }
+})
+
+test("delayed verifier cannot settle attempt 2 with stale attempt 1 PASS or FAIL identity", async () => {
+  const { addTasks, attachSession, awaitVerification, emptyScheduler, requeueBlockedTask, schedule } = await import("../../lib/scheduler-core")
+  const { readScheduler, writeScheduler } = await import("../../lib/scheduler-store")
+  const { claimWorkerFiles, dispatchWorkPackage, retryWorkPackage, submitWorkPackageResult } = await import("../../lib/worker-registry-core")
+  const { readWorkerRegistry } = await import("../../lib/worker-registry-store")
+
+  for (const outcome of ["pass", "fail"] as const) {
+    const env = await setupAgent("orchestrator")
+    try {
+      const now = "2026-12-29T00:00:00.000Z"
+      const slice = { sliceId: "slice-01", filesByScope: { assigned_files: ["src/one.rs"] } }
+      const regFile = join(env.root, ".opencode", "state", "worker-registry.json")
+      const schedFile = join(env.root, ".opencode", "state", "scheduler.json")
+      await registerAssignment(env, "task-stale-v", "coder", ["src/one.rs"])
+
+      // Attempt 1 completes and reaches ready_for_verification.
+      let reg = await readWorkerRegistry(regFile)
+      reg = dispatchWorkPackage(reg, { assignmentID: "task-stale-v", agent: "coder", sessionID: "worker-1" }, now)
+      reg = applyWorkerEvent(reg, { type: "session.step.started", data: { sessionID: "worker-1", agent: "coder" } }, slice, now)
+      reg = claimWorkerFiles(reg, { sessionID: "worker-1", agent: "coder", slice, files: ["src/one.rs"], assignmentID: "task-stale-v" }, now)
+      reg = submitWorkPackageResult(reg, { assignmentID: "task-stale-v", agent: "coder", sessionID: "worker-1", summary: "a1", changedPaths: ["src/one.rs"], decisions: [], blockers: [], checksRun: [] }, now)
+      reg = applyWorkerEvent(reg, { type: "session.text.ended", data: { sessionID: "worker-1", assistantMessageID: "a1", text: "done" } }, null, now)
+      reg = applyWorkerEvent(reg, { type: "session.step.ended", data: { sessionID: "worker-1", assistantMessageID: "a1", finish: "stop" } }, null, now)
+      reg = applyWorkerEvent(reg, { type: "session.execution.succeeded", data: { sessionID: "worker-1" } }, null, now)
+
+      let sched = emptyScheduler({ total_slots: 4, reserved: { coordinator: 0, verifier: 1, recovery: 1 } }, now)
+      sched = addTasks(sched, [{ task_id: "task-stale-v", depends_on: [], role: "worker", slots: 1, priority: 0 }], now)
+      schedule(sched, now)
+      const epoch1 = sched.tasks[0].active_attempt!.lease_epoch
+      attachSession(sched, "task-stale-v", epoch1, "worker-1", now)
+      awaitVerification(sched, "task-stale-v", epoch1, now)
+
+      // Attempt 1 fails and is retried; attempt 2 reaches ready_for_verification.
+      reg = { ...reg, assignments: reg.assignments.map((a) => a.assignment_id === "task-stale-v" ? { ...a, status: "blocked" as const } : a) }
+      sched.tasks[0].status = "blocked"
+      reg = retryWorkPackage(reg, { assignmentID: "task-stale-v", actor: "orchestrator", reason: "retry" }, now)
+      requeueBlockedTask(sched, "task-stale-v", "retry", now)
+
+      reg = dispatchWorkPackage(reg, { assignmentID: "task-stale-v", agent: "coder", sessionID: "worker-2" }, now)
+      reg = applyWorkerEvent(reg, { type: "session.step.started", data: { sessionID: "worker-2", agent: "coder" } }, slice, now)
+      reg = claimWorkerFiles(reg, { sessionID: "worker-2", agent: "coder", slice, files: ["src/one.rs"], assignmentID: "task-stale-v" }, now)
+      reg = submitWorkPackageResult(reg, { assignmentID: "task-stale-v", agent: "coder", sessionID: "worker-2", summary: "a2", changedPaths: ["src/one.rs"], decisions: [], blockers: [], checksRun: [] }, now)
+      reg = applyWorkerEvent(reg, { type: "session.text.ended", data: { sessionID: "worker-2", assistantMessageID: "a2", text: "done 2" } }, null, now)
+      reg = applyWorkerEvent(reg, { type: "session.step.ended", data: { sessionID: "worker-2", assistantMessageID: "a2", finish: "stop" } }, null, now)
+      reg = applyWorkerEvent(reg, { type: "session.execution.succeeded", data: { sessionID: "worker-2" } }, null, now)
+
+      schedule(sched, now)
+      const epoch2 = sched.tasks[0].active_attempt!.lease_epoch
+      attachSession(sched, "task-stale-v", epoch2, "worker-2", now)
+      awaitVerification(sched, "task-stale-v", epoch2, now)
+      await writeWorkerRegistry(regFile, reg)
+      await writeScheduler(schedFile, sched)
+
+      const verifierCtx = { ...env.context, agent: "verifier", sessionID: "verifier-A" }
+      // 1) Stale worker session ID (even with current epoch) rejected.
+      await expect(env.hooks.tool.harness_record_verification.execute({
+        assignment_id: "task-stale-v",
+        expected_worker_session_id: "worker-1",
+        expected_lease_epoch: epoch1,
+        outcome,
+        evidence: ["stale attempt 1 evidence"],
+      }, verifierCtx)).rejects.toThrow("STALE_LEASE_EPOCH")
+
+      // 2) Matching worker session ID with stale lease epoch rejected BEFORE registry mutation.
+      await expect(env.hooks.tool.harness_record_verification.execute({
+        assignment_id: "task-stale-v",
+        expected_worker_session_id: "worker-2",
+        expected_lease_epoch: epoch1,
+        outcome,
+        evidence: ["wrong epoch"],
+      }, verifierCtx)).rejects.toThrow("STALE_LEASE_EPOCH")
+
+      // 3) Stale worker session ID with current lease epoch rejected.
+      await expect(env.hooks.tool.harness_record_verification.execute({
+        assignment_id: "task-stale-v",
+        expected_worker_session_id: "worker-1",
+        expected_lease_epoch: epoch2,
+        outcome,
+        evidence: ["wrong worker"],
+      }, verifierCtx)).rejects.toThrow("STALE_WORKER_ATTEMPT")
+
+      // Both stores must remain completely unchanged.
+      const afterReg = await readWorkerRegistry(regFile)
+      const afterSched = await readScheduler(schedFile)
+      expect(afterReg.assignments[0].status).toBe("ready_for_verification")
+      expect(afterReg.assignments[0].claimed_session_id).toBe("worker-2")
+      expect(afterReg.assignments[0].worker_result?.submitted_by).toBe("worker-2")
+      expect(afterReg.assignments[0].verification_outcome ?? null).toBeNull()
+      expect(afterSched.tasks[0].status).toBe("awaiting_verification")
+      expect(afterSched.tasks[0].lease_epoch).toBe(epoch2)
+    } finally {
+      await env.cleanup()
+    }
+  }
+})
+
+test("harness_record_verification fails closed when scheduler task is missing without mutating either store", async () => {
+  const { existsSync } = await import("node:fs")
+  const { claimWorkerFiles, dispatchWorkPackage, submitWorkPackageResult } = await import("../../lib/worker-registry-core")
+  const { readWorkerRegistry } = await import("../../lib/worker-registry-store")
+
+  const env = await setupAgent("orchestrator")
+  try {
+    const now = "2026-12-29T00:00:00.000Z"
+    const slice = { sliceId: "slice-01", filesByScope: { assigned_files: ["src/one.rs"] } }
+    const regFile = join(env.root, ".opencode", "state", "worker-registry.json")
+    const schedFile = join(env.root, ".opencode", "state", "scheduler.json")
+    await registerAssignment(env, "task-missing-sched", "coder", ["src/one.rs"])
+
+    let reg = await readWorkerRegistry(regFile)
+    reg = dispatchWorkPackage(reg, { assignmentID: "task-missing-sched", agent: "coder", sessionID: "w-miss" }, now)
+    reg = applyWorkerEvent(reg, { type: "session.step.started", data: { sessionID: "w-miss", agent: "coder" } }, slice, now)
+    reg = claimWorkerFiles(reg, { sessionID: "w-miss", agent: "coder", slice, files: ["src/one.rs"], assignmentID: "task-missing-sched" }, now)
+    reg = submitWorkPackageResult(reg, { assignmentID: "task-missing-sched", agent: "coder", sessionID: "w-miss", summary: "ok", changedPaths: ["src/one.rs"], decisions: [], blockers: [], checksRun: [] }, now)
+    reg = applyWorkerEvent(reg, { type: "session.text.ended", data: { sessionID: "w-miss", assistantMessageID: "m1", text: "done" } }, null, now)
+    reg = applyWorkerEvent(reg, { type: "session.step.ended", data: { sessionID: "w-miss", assistantMessageID: "m1", finish: "stop" } }, null, now)
+    reg = applyWorkerEvent(reg, { type: "session.execution.succeeded", data: { sessionID: "w-miss" } }, null, now)
+    await writeWorkerRegistry(regFile, reg)
+    const beforeBytes = await readFile(regFile, "utf8")
+    expect(existsSync(schedFile)).toBe(false)
+
+    await expect(env.hooks.tool.harness_record_verification.execute({
+      assignment_id: "task-missing-sched",
+      expected_worker_session_id: "w-miss",
+      expected_lease_epoch: 1,
+      outcome: "pass",
+      evidence: ["attempting verify without scheduler task"],
+    }, { ...env.context, agent: "verifier", sessionID: "verifier-miss" })).rejects.toThrow("MISSING_SCHEDULER_TASK")
+
+    expect(await readFile(regFile, "utf8")).toBe(beforeBytes)
+    expect(existsSync(schedFile)).toBe(false)
+  } finally {
+    await env.cleanup()
+  }
+})
+
+test("verification holds both registry and scheduler locks so concurrent retry cannot interleave", async () => {
+  const { dlopen, FFIType } = await import("bun:ffi")
+  const { open } = await import("node:fs/promises")
+  const libc = dlopen("libc.so.6", {
+    flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+  })
+  const isKernelLocked = async (lockPath: string): Promise<boolean> => {
+    try {
+      const h = await open(lockPath, "a+", 0o600)
+      try {
+        const res = libc.symbols.flock(h.fd, 2 | 4) // LOCK_EX | LOCK_NB
+        if (res === 0) {
+          libc.symbols.flock(h.fd, 8) // LOCK_UN
+          return false
+        }
+        return true
+      } finally {
+        await h.close().catch(() => {})
+      }
+    } catch {
+      return false
+    }
+  }
+  const { addTasks, attachSession, awaitVerification, emptyScheduler, schedule } = await import("../../lib/scheduler-core")
+  const { readScheduler, writeScheduler } = await import("../../lib/scheduler-store")
+  const { claimWorkerFiles, dispatchWorkPackage, submitWorkPackageResult } = await import("../../lib/worker-registry-core")
+  const { readWorkerRegistry, withWorkerRegistryLock } = await import("../../lib/worker-registry-store")
+
+  for (const outcome of ["pass", "fail"] as const) {
+    const env = await setupAgent("orchestrator")
+    try {
+      const now = "2026-12-29T00:00:00.000Z"
+      const slice = { sliceId: "slice-01", filesByScope: { assigned_files: ["src/one.rs"] } }
+      const regFile = join(env.root, ".opencode", "state", "worker-registry.json")
+      const schedFile = join(env.root, ".opencode", "state", "scheduler.json")
+      await registerAssignment(env, "task-lock-order", "coder", ["src/one.rs"])
+
+      let reg = await readWorkerRegistry(regFile)
+      reg = dispatchWorkPackage(reg, { assignmentID: "task-lock-order", agent: "coder", sessionID: "w-1" }, now)
+      reg = applyWorkerEvent(reg, { type: "session.step.started", data: { sessionID: "w-1", agent: "coder" } }, slice, now)
+      reg = claimWorkerFiles(reg, { sessionID: "w-1", agent: "coder", slice, files: ["src/one.rs"], assignmentID: "task-lock-order" }, now)
+      reg = submitWorkPackageResult(reg, { assignmentID: "task-lock-order", agent: "coder", sessionID: "w-1", summary: "ok", changedPaths: ["src/one.rs"], decisions: [], blockers: [], checksRun: [] }, now)
+      reg = applyWorkerEvent(reg, { type: "session.text.ended", data: { sessionID: "w-1", assistantMessageID: "m1", text: "done" } }, null, now)
+      reg = applyWorkerEvent(reg, { type: "session.step.ended", data: { sessionID: "w-1", assistantMessageID: "m1", finish: "stop" } }, null, now)
+      reg = applyWorkerEvent(reg, { type: "session.execution.succeeded", data: { sessionID: "w-1" } }, null, now)
+      await writeWorkerRegistry(regFile, reg)
+
+      let sched = emptyScheduler({ total_slots: 4, reserved: { coordinator: 0, verifier: 1, recovery: 1 } }, now)
+      sched = addTasks(sched, [{ task_id: "task-lock-order", depends_on: [], role: "worker", slots: 1, priority: 0 }], now)
+      schedule(sched, now)
+      attachSession(sched, "task-lock-order", 1, "w-1", now)
+      awaitVerification(sched, "task-lock-order", 1, now)
+      await writeScheduler(schedFile, sched)
+
+      let releaseSchedLock!: () => void
+      const schedLockGate = new Promise<void>((r) => { releaseSchedLock = r })
+      let schedLockHeld!: () => void
+      const schedLockReady = new Promise<void>((r) => { schedLockHeld = r })
+
+      const holder = withWorkerRegistryLock(schedFile + ".lock", async () => {
+        schedLockHeld()
+        await schedLockGate
+      })
+      await schedLockReady
+
+      const verifierCtx = { ...env.context, agent: "verifier", sessionID: "verifier-lock" }
+      const verifyPromise = env.hooks.tool.harness_record_verification.execute({
+        assignment_id: "task-lock-order",
+        expected_worker_session_id: "w-1",
+        expected_lease_epoch: 1,
+        outcome,
+        evidence: ["locked verification " + outcome],
+      }, verifierCtx)
+
+      // Wait until verification actually holds the kernel flock on worker-registry.json.lock
+      // (file existence alone does not indicate ownership for stable-inode flock files).
+      while (!(await isKernelLocked(regFile + ".lock"))) await new Promise((r) => setTimeout(r, 5))
+
+      // Start a real competing retry operation while verification owns worker-registry.json.lock.
+      let retrySettled = false
+      const retryPromise = executeGuardedControl({
+        workspaceRoot: env.root,
+        action: "retry_assignment",
+        assignmentId: "task-lock-order",
+        actor: "orchestrator",
+        reason: "competing retry during verification",
+      }).then(
+        (value) => { retrySettled = true; return { ok: true as const, value } },
+        (error) => { retrySettled = true; return { ok: false as const, error: error instanceof Error ? error.message : String(error) } },
+      )
+
+      // Intermediate state: competing retry MUST still be blocked and neither store mutated.
+      await new Promise((r) => setTimeout(r, 40))
+      expect(retrySettled).toBe(false)
+      expect((await readWorkerRegistry(regFile)).assignments[0].status).toBe("ready_for_verification")
+      expect((await readScheduler(schedFile)).tasks[0].status).toBe("awaiting_verification")
+
+      // Release scheduler lock so verification completes first, then retry proceeds against settled state.
+      releaseSchedLock()
+      await holder
+      const res = JSON.parse(await verifyPromise)
+      const retryRes = await retryPromise
+
+      expect(res.status).toBe(outcome === "pass" ? "completed" : "blocked")
+      expect(res.expected_worker_session_id).toBe("w-1")
+      expect(res.expected_lease_epoch).toBe(1)
+
+      const finalReg = await readWorkerRegistry(regFile)
+      const finalSched = await readScheduler(schedFile)
+      if (outcome === "pass") {
+        expect(retryRes.ok).toBe(false)
+        expect(retryRes.error).toContain("only blocked assignments may be retried")
+        expect(finalReg.assignments[0].status).toBe("completed")
+        expect(finalSched.tasks[0].status).toBe("completed")
+      } else {
+        expect(retryRes.ok).toBe(true)
+        expect(finalReg.assignments[0].status).toBe("ready")
+        expect(finalReg.assignments[0].worker_result).toBeNull()
+        expect(finalSched.tasks[0].status).toBe("ready")
+        expect(finalSched.tasks[0].lease_epoch).toBe(1)
+      }
+    } finally {
+      await env.cleanup()
+    }
+  }
+})
+
+test("verifier, reviewer, and orchestrator instructions require immutable attempt identity", async () => {
+  for (const [file, required] of [
+    ["agents/verifier.md", ["expected_worker_session_id", "expected_lease_epoch"]],
+    ["agents/reviewer.md", ["expected_worker_session_id", "expected_lease_epoch"]],
+    ["agents/orchestrator.md", ["expected_worker_session_id", "expected_lease_epoch"]],
+  ] as const) {
+    const content = await readFile(join(repoRoot, file), "utf8")
+    for (const token of required) expect(content).toContain(token)
+  }
+})
+
+test("harness_close_assignment reports pending_stop=true and resources_released=false when scheduler task is still running", async () => {
+  const { addTasks, attachSession, emptyScheduler, schedule } = await import("../../lib/scheduler-core")
+  const { readScheduler, writeScheduler } = await import("../../lib/scheduler-store")
+  const env = await setupAgent("orchestrator")
+  try {
+    const schedFile = join(env.root, ".opencode", "state", "scheduler.json")
+    await registerAssignment(env, "task-close-pending", "coder", ["src/one.rs"])
+    const sched = addTasks(emptyScheduler(), [{ task_id: "task-close-pending", depends_on: [], role: "worker", slots: 1, priority: 0 }])
+    schedule(sched)
+    attachSession(sched, "task-close-pending", 1, "w-still-running")
+    await writeScheduler(schedFile, sched)
+
+    const res = JSON.parse(await env.hooks.tool.harness_close_assignment.execute({
+      assignment_id: "task-close-pending",
+      reason: "close while scheduler task still running",
+    }, env.context))
+    expect(res.status).toBe("abandoned")
+    expect(res.pending_stop).toBe(true)
+    expect(res.resources_released).toBe(false)
+    const afterSched = await readScheduler(schedFile)
+    expect(afterSched.tasks[0].status).toBe("running")
+    expect(afterSched.tasks[0].active_attempt?.stop_requested_at).toBeTruthy()
+    expect(afterSched.tasks[0].active_attempt?.stop_disposition).toBe("abandoned")
+  } finally {
+    await env.cleanup()
+  }
+})
+
+test("Instruction 028: duplicate dispatch rejected before admission, concurrent dispatch reserves once, and session.create receives metadata", async () => {
+  const { readScheduler } = await import("../../lib/scheduler-store")
+  const { readWorkerRegistry } = await import("../../lib/worker-registry-store")
+  const env = await setupAgent("orchestrator")
+  const createdBodies: any[] = []
+  let createCalls = 0
+  try {
+    await registerAssignment(env, "task-dup-028", "coder", ["src/one.rs"])
+    const client = {
+      session: {
+        create: async (args: any) => {
+          createCalls += 1
+          createdBodies.push(args.body)
+          return { data: { id: "sess-028-" + createCalls } }
+        },
+        promptAsync: async () => ({ data: undefined }),
+        abort: async () => ({ data: undefined }),
+        delete: async () => ({ data: undefined }),
+      },
+    }
+    const plugin: any = await createHarnessToolHooks({ directory: env.root, worktree: env.root, client } as any, { configDirectory: env.configDirectory })
+
+    // Two concurrent dispatch requests: exactly one may reserve and create a session.
+    const results = await Promise.allSettled([
+      plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-dup-028" }, env.context),
+      plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-dup-028" }, env.context),
+    ])
+    const fulfilled = results.filter((r) => r.status === "fulfilled")
+    const rejected = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[]
+    expect(fulfilled.length).toBe(1)
+    expect(rejected.length).toBe(1)
+    expect(String(rejected[0].reason)).toContain("not ready for dispatch")
+    expect(createCalls).toBe(1)
+
+    // Verify immutable identity metadata forwarded to session.create().
+    const reg = await readWorkerRegistry(join(env.root, ".opencode", "state", "worker-registry.json"))
+    const sched = await readScheduler(join(env.root, ".opencode", "state", "scheduler.json"))
+    expect(createdBodies[0].metadata).toEqual({
+      assignment_id: "task-dup-028",
+      dispatch_nonce: reg.assignments[0].dispatch_nonce,
+      lease_epoch: 1,
+    })
+    expect(reg.assignments[0].dispatch_lease_epoch).toBe(1)
+    expect(sched.tasks[0].lease_epoch).toBe(1)
+    expect(sched.tasks[0].active_attempt?.session_id).toBe("sess-028-1")
+  } finally {
+    await env.cleanup()
+  }
+})
+
+test("Instruction 028: existing dispatching assignment cannot allocate a scheduler slot on duplicate dispatch", async () => {
+  const { readScheduler } = await import("../../lib/scheduler-store")
+  const { beginWorkPackageDispatch } = await import("../../lib/worker-registry-core")
+  const { readWorkerRegistry } = await import("../../lib/worker-registry-store")
+  const { existsSync } = await import("node:fs")
+  const env = await setupAgent("orchestrator")
+  try {
+    await registerAssignment(env, "task-pre-dispatching", "coder", ["src/one.rs"])
+    const regFile = join(env.root, ".opencode", "state", "worker-registry.json")
+    const schedFile = join(env.root, ".opencode", "state", "scheduler.json")
+    const reg = await readWorkerRegistry(regFile)
+    await writeWorkerRegistry(regFile, beginWorkPackageDispatch(reg, { assignmentID: "task-pre-dispatching", dispatchNonce: "nonce-pre-1234", dispatchLeaseEpoch: 1 }))
+
+    let createCalls = 0
+    const client = {
+      session: {
+        create: async () => { createCalls += 1; return { data: { id: "should-not-exist" } } },
+        promptAsync: async () => ({ data: undefined }),
+      },
+    }
+    const plugin: any = await createHarnessToolHooks({ directory: env.root, worktree: env.root, client } as any, { configDirectory: env.configDirectory })
+    await expect(plugin.tool.harness_dispatch_assignment.execute({ assignment_id: "task-pre-dispatching" }, env.context))
+      .rejects.toThrow("not ready for dispatch")
+    expect(createCalls).toBe(0)
+    expect(existsSync(schedFile)).toBe(false)
   } finally {
     await env.cleanup()
   }

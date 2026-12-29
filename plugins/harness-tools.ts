@@ -10,7 +10,7 @@ import { abandonWorkPackage, assignmentHoldsFiles, beginWorkPackageDispatch, cla
 import { parseSliceLifecycle, transitionSliceLifecycle } from "../lib/slice-lifecycle"
 import { createHash, randomUUID } from "node:crypto"
 import { readWorkerRegistry, updateWorkerRegistry, withWorkerRegistryLock, writeWorkerRegistry } from "../lib/worker-registry-store"
-import { updateScheduler, readScheduler } from "../lib/scheduler-store"
+import { updateScheduler, readScheduler, writeScheduler } from "../lib/scheduler-store"
 import { admitAssignment, attachSession, canAdmitRouteCapacity, readyQueue, recordRouteUsage, requestStopAssignment, runningSlots, settleVerification, startAssignment, stopAssignment } from "../lib/scheduler-core"
 import { buildModelRegistry, readProvidersRegistry } from "../lib/provider-registry"
 import { selectModel, type SelectionResult } from "../lib/model-eligibility"
@@ -986,9 +986,11 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
       }),
 
       harness_record_verification: harnessTool({
-        description: "Record the assigned Verifier/Reviewer result for a completed worker package. PASS completes the package and releases its paths; FAIL leaves it blocked and reserved for explicit remediation.",
+        description: "Record the assigned Verifier/Reviewer result for a completed worker package, bound to the exact worker session ID and scheduler lease epoch inspected. PASS completes the package and releases its paths; FAIL leaves it blocked and reserved for explicit remediation.",
         args: {
           assignment_id: z.string().min(1).max(120),
+          expected_worker_session_id: z.string().min(1).max(200),
+          expected_lease_epoch: z.number().int().min(1),
           outcome: z.enum(["pass", "fail"]),
           evidence: z.array(z.string()).min(1).max(10),
         },
@@ -997,23 +999,71 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
           if (!getAgentCapability(agent)?.canVerify) {
             throw new Error("only a registered Verifier or Reviewer may record verification")
           }
+          const expectedWorkerSessionID = String(args.expected_worker_session_id ?? "").trim()
+          const expectedLeaseEpoch = args.expected_lease_epoch
+          if (!expectedWorkerSessionID) {
+            throw new Error("expected_worker_session_id is required to bind verification to the inspected worker attempt")
+          }
+          if (!Number.isInteger(expectedLeaseEpoch) || expectedLeaseEpoch < 1) {
+            throw new Error("expected_lease_epoch must be a positive integer identifying the inspected scheduler lease epoch")
+          }
           const root = await workspaceRoot(context)
           const registryFile = resolve(root, ".opencode", "state", "worker-registry.json")
-          const registry = await updateWorkerRegistry(registryFile, (current) => recordWorkPackageVerification(current, {
-            assignmentID: args.assignment_id,
-            agent,
-            sessionID: context.sessionID,
-            outcome: args.outcome,
-            evidence: args.evidence,
-          }))
-          const assignment = registry.assignments.find((entry) => entry.assignment_id === args.assignment_id)
-          await updateScheduler(resolve(root, ".opencode", "state", "scheduler.json"), (state) => {
-            const task = state.tasks.find((entry) => entry.task_id === args.assignment_id)
-            const expectedEpoch = task?.active_attempt?.lease_epoch ?? task?.lease_epoch ?? null
-            settleVerification(state, args.assignment_id, args.outcome === "pass",
-              args.outcome === "pass" ? "verification PASS recorded" : "verification FAIL recorded",
-              new Date().toISOString(), expectedEpoch)
-            return state
+          const schedulerFile = resolve(root, ".opencode", "state", "scheduler.json")
+
+          // Deterministic lock order: worker-registry.json.lock -> scheduler.json.lock.
+          // Validates both stores BEFORE mutating either, preventing concurrent retry/reassignment
+          // from interleaving between identity validation and verification settlement.
+          const { assignment } = await withWorkerRegistryLock(registryFile + ".lock", async () => {
+            return withWorkerRegistryLock(schedulerFile + ".lock", async () => {
+              const currentRegistry = await readWorkerRegistry(registryFile)
+              const currentScheduler = await readScheduler(schedulerFile, true)
+
+              // Validate scheduler attempt identity before any registry mutation.
+              const task = currentScheduler.tasks.find((entry) => entry.task_id === args.assignment_id)
+              if (!task) {
+                throw new Error("MISSING_SCHEDULER_TASK: scheduler task '" + args.assignment_id + "' does not exist; verification requires a matching scheduler attempt")
+              }
+              if (task.status !== "awaiting_verification" && task.status !== "running") {
+                throw new Error("STALE_LEASE_EPOCH: scheduler task '" + args.assignment_id + "' is not awaiting verification (status=" + task.status + ")")
+              }
+              const currentEpoch = task.status === "running" && task.active_attempt
+                ? task.active_attempt.lease_epoch
+                : task.lease_epoch
+              if (currentEpoch !== expectedLeaseEpoch) {
+                throw new Error("STALE_LEASE_EPOCH: verification for '" + args.assignment_id + "' expected lease epoch " + expectedLeaseEpoch + ", current " + currentEpoch)
+              }
+              if (task.status === "running" && task.active_attempt?.session_id !== expectedWorkerSessionID) {
+                throw new Error("STALE_WORKER_ATTEMPT: scheduler task '" + args.assignment_id + "' active session '" + (task.active_attempt?.session_id ?? "none") + "' does not match expected '" + expectedWorkerSessionID + "'")
+              }
+
+              // Validate registry provenance, status, verifier role, and evidence before mutation.
+              const nextRegistry = recordWorkPackageVerification(currentRegistry, {
+                assignmentID: args.assignment_id,
+                agent,
+                sessionID: context.sessionID,
+                expectedWorkerSessionID,
+                expectedLeaseEpoch,
+                outcome: args.outcome,
+                evidence: args.evidence,
+              })
+
+              // Apply scheduler settlement using the exact caller-supplied expected epoch.
+              settleVerification(
+                currentScheduler,
+                args.assignment_id,
+                args.outcome === "pass",
+                args.outcome === "pass" ? "verification PASS recorded" : "verification FAIL recorded",
+                new Date().toISOString(),
+                expectedLeaseEpoch,
+              )
+
+              await writeWorkerRegistry(registryFile, nextRegistry)
+              await writeScheduler(schedulerFile, currentScheduler)
+              return {
+                assignment: nextRegistry.assignments.find((entry) => entry.assignment_id === args.assignment_id),
+              }
+            })
           })
           let worktreeCleanup: { removed: boolean; phase: string; preserved_dirty: boolean } | null = null
           if (assignment?.status === "completed" && assignment.verification_outcome === "pass" && existsSync(worktreeStatePath(root))) {
@@ -1037,6 +1087,8 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
           }
           return boundedOutput({
             assignment_id: args.assignment_id,
+            expected_worker_session_id: expectedWorkerSessionID,
+            expected_lease_epoch: expectedLeaseEpoch,
             status: assignment?.status ?? "unknown",
             outcome: assignment?.verification_outcome ?? args.outcome,
             verified_by: context.sessionID,
@@ -1061,47 +1113,81 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
           const root = await workspaceRoot(context)
           const registryFile = resolve(root, ".opencode", "state", "worker-registry.json")
           const schedulerFile = resolve(root, ".opencode", "state", "scheduler.json")
-          const registry = await updateWorkerRegistry(registryFile, (current) => abandonWorkPackage(current, {
-            assignmentID: args.assignment_id,
-            actor,
-            reason: args.reason,
-          }))
-          const assignment = registry.assignments.find((entry) => entry.assignment_id === args.assignment_id)
-          let worktreeCleanup: { removed: boolean; phase: string; preserved_dirty: boolean } | null = null
-          if (assignment?.status === "abandoned") {
-            let pendingStop = false
-            await updateScheduler(schedulerFile, (state) => {
-              const task = state.tasks.find((entry) => entry.task_id === args.assignment_id)
-              const expectedEpoch = task?.active_attempt?.lease_epoch ?? null
-              const res = requestStopAssignment(state, args.assignment_id, expectedEpoch, "abandoned", "abandoned by " + actor + ": " + args.reason, new Date().toISOString())
-              pendingStop = res.pending_stop
-              return state
-            })
-            // Phase 9B: an abandoned assignment never auto-deletes its worktree.
-            // safeRemoveWorktree records the preserved state when present.
-            if (existsSync(worktreeStatePath(root))) {
-              try {
-                const res = await safeRemoveWorktree({
-                  repoRoot: root,
-                  assignmentId: args.assignment_id,
-                  terminalSession: true,
-                  integrationCompleted: false,
-                })
-                worktreeCleanup = {
-                  removed: res.removed,
-                  phase: res.record.phase,
-                  preserved_dirty: res.record.phase === "preserved_dirty",
-                }
-              } catch {
-                /* worktree may not belong to this assignment */
+          const { assignment, pendingStop, schedulerTerminal } = await withWorkerRegistryLock(registryFile + ".lock", async () => {
+            return withWorkerRegistryLock(schedulerFile + ".lock", async () => {
+              const currentRegistry = await readWorkerRegistry(registryFile, false)
+              const currentScheduler = await readScheduler(schedulerFile, true)
+              const task = currentScheduler.tasks.find((entry) => entry.task_id === args.assignment_id)
+              if (!task) {
+                throw new Error("MISSING_SCHEDULER_TASK: scheduler task '" + args.assignment_id + "' does not exist")
               }
+              if (task.active_attempt && task.active_attempt.lease_epoch !== task.lease_epoch) {
+                throw new Error("LEASE_EPOCH_CONFLICT: task '" + args.assignment_id + "' lease_epoch=" + task.lease_epoch + " disagrees with active_attempt.lease_epoch=" + task.active_attempt.lease_epoch)
+              }
+              const fromEpoch = task.lease_epoch
+              const nextRegistry = abandonWorkPackage(currentRegistry, {
+                assignmentID: args.assignment_id,
+                actor,
+                reason: args.reason,
+                abandonFromLeaseEpoch: fromEpoch,
+              })
+              let isPendingStop = false
+              let isTerminal = false
+              if (task.status === "abandoned" && !task.active_attempt) {
+                isTerminal = true
+              } else if (task.status === "blocked") {
+                task.status = "abandoned"
+                task.reason = "abandoned by " + actor + ": " + args.reason
+                isTerminal = true
+              } else {
+                const res = requestStopAssignment(currentScheduler, args.assignment_id, fromEpoch, "abandoned", "abandoned by " + actor + ": " + args.reason, new Date().toISOString())
+                isPendingStop = res.pending_stop
+                isTerminal = !isPendingStop && task.status === "abandoned" && !task.active_attempt
+              }
+              await writeWorkerRegistry(registryFile, nextRegistry)
+              await writeScheduler(schedulerFile, currentScheduler)
+              let finalRegistry = nextRegistry
+              if (isTerminal) {
+                finalRegistry = {
+                  ...nextRegistry,
+                  assignments: nextRegistry.assignments.map((entry) =>
+                    entry.assignment_id === args.assignment_id ? { ...entry, pending_abandon_from_lease_epoch: null } : entry),
+                }
+                await writeWorkerRegistry(registryFile, finalRegistry)
+              }
+              return {
+                assignment: finalRegistry.assignments.find((entry) => entry.assignment_id === args.assignment_id),
+                pendingStop: isPendingStop,
+                schedulerTerminal: isTerminal,
+              }
+            })
+          })
+          let worktreeCleanup: { removed: boolean; phase: string; preserved_dirty: boolean } | null = null
+          // Phase 9B: an abandoned assignment never auto-deletes its worktree.
+          // Defer cleanup until scheduler termination is confirmed (never while pending_stop).
+          if (assignment?.status === "abandoned" && schedulerTerminal && !pendingStop && existsSync(worktreeStatePath(root))) {
+            try {
+              const res = await safeRemoveWorktree({
+                repoRoot: root,
+                assignmentId: args.assignment_id,
+                terminalSession: true,
+                integrationCompleted: false,
+              })
+              worktreeCleanup = {
+                removed: res.removed,
+                phase: res.record.phase,
+                preserved_dirty: res.record.phase === "preserved_dirty",
+              }
+            } catch {
+              /* worktree may not belong to this assignment */
             }
           }
           return boundedOutput({
             assignment_id: args.assignment_id,
             status: assignment?.status ?? "unknown",
             close_reason: assignment?.close_reason ?? null,
-            resources_released: assignment?.status === "abandoned",
+            pending_stop: pendingStop,
+            resources_released: assignment?.status === "abandoned" && schedulerTerminal && !pendingStop,
             ...(worktreeCleanup ? { worktree_cleanup: worktreeCleanup } : {}),
           })
         },
@@ -1135,7 +1221,7 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
             }
             const assignment = registry.assignments.find((entry) => entry.assignment_id === args.assignment_id)
             if (!assignment) throw new Error("unknown work package '" + args.assignment_id + "'; run harness_validate_assignment first")
-            if (assignment.status !== "ready" && assignment.status !== "dispatching") {
+            if (assignment.status !== "ready") {
               throw new Error("work package '" + args.assignment_id + "' is not ready for dispatch (status=" + assignment.status + ")")
             }
             const unmet = (assignment.depends_on ?? []).filter((dependency: string) =>
@@ -1168,29 +1254,59 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
             }
           }
 
-          // Scheduler admission and slot grant: reserved capacity stays a floor,
-          // so a dispatch that would starve verification is refused up front.
-          // A paused admission (Phase 12 guarded control) refuses dispatch before
-          // any registry or git mutation.
+          // Co-commit scheduler admission/slot grant and registry dispatch intent
+          // under nested worker-registry.json.lock -> scheduler.json.lock before
+          // creating any worktree or external session.
+          const dispatchNonce = randomUUID()
           let schedulerLease: number | null = null
           let schedulerStatus: string | null = null
-          await updateScheduler(schedulerFile, (state) => {
-            if (state.admission_paused) throw new Error("scheduler admission is paused; resume scheduling before dispatching work packages")
-            if (routeKey && !canAdmitRouteCapacity(state, routeKey, 0)) {
-              throw new Error("ROUTE_CAPACITY_EXCEEDED: route '" + routeKey + "' reached RPM/TPM limit")
-            }
-            admitAssignment(state, {
-              task_id: candidate.assignment_id,
-              depends_on: candidate.depends_on ?? [],
-              role: "worker",
-              slots: 1,
-              priority: 0,
-              max_attempts: candidate.max_attempts,
+          await withWorkerRegistryLock(registryFile + ".lock", async () => {
+            await withWorkerRegistryLock(schedulerFile + ".lock", async () => {
+              const currentReg = await readWorkerRegistry(registryFile)
+              const currentAssignment = currentReg.assignments.find((entry) => entry.assignment_id === args.assignment_id)
+              if (!currentAssignment) throw new Error("unknown work package '" + args.assignment_id + "'; run harness_validate_assignment first")
+              if (currentAssignment.status !== "ready") {
+                throw new Error("work package '" + args.assignment_id + "' is not ready for dispatch (status=" + currentAssignment.status + ")")
+              }
+              const unmet = (currentAssignment.depends_on ?? []).filter((dependency: string) =>
+                currentReg.assignments.find((entry) => entry.assignment_id === dependency)?.status !== "completed")
+              if (unmet.length) {
+                throw new Error("work package '" + args.assignment_id + "' has incomplete dependencies: " + unmet.join(", "))
+              }
+
+              const state = await readScheduler(schedulerFile, true)
+              if (state.admission_paused) throw new Error("scheduler admission is paused; resume scheduling before dispatching work packages")
+              if (routeKey && !canAdmitRouteCapacity(state, routeKey, 0)) {
+                throw new Error("ROUTE_CAPACITY_EXCEEDED: route '" + routeKey + "' reached RPM/TPM limit")
+              }
+              admitAssignment(state, {
+                task_id: currentAssignment.assignment_id,
+                depends_on: currentAssignment.depends_on ?? [],
+                role: "worker",
+                slots: 1,
+                priority: 0,
+                max_attempts: currentAssignment.max_attempts,
+              })
+              schedulerLease = startAssignment(state, currentAssignment.assignment_id)
+              schedulerStatus = state.tasks.find((task) => task.task_id === currentAssignment.assignment_id)?.status ?? null
+              if (schedulerLease === null) {
+                if (schedulerStatus !== "pending" && schedulerStatus !== "blocked") {
+                  stopAssignment(state, currentAssignment.assignment_id, null, "blocked", "no execution slot available under reserved capacity", new Date().toISOString())
+                  await writeScheduler(schedulerFile, state)
+                }
+                return
+              }
+              if (routeKey) recordRouteUsage(state, routeKey, 0)
+              // Compute registry dispatch intent binding dispatch_nonce and new lease_epoch.
+              const nextReg = beginWorkPackageDispatch(currentReg, {
+                assignmentID: currentAssignment.assignment_id,
+                dispatchNonce,
+                dispatchLeaseEpoch: schedulerLease,
+              })
+              // Persist registry intent first so startup can recover partial reservation.
+              await writeWorkerRegistry(registryFile, nextReg)
+              await writeScheduler(schedulerFile, state)
             })
-            schedulerLease = startAssignment(state, candidate.assignment_id)
-            schedulerStatus = state.tasks.find((task) => task.task_id === candidate.assignment_id)?.status ?? null
-            if (schedulerLease !== null && routeKey) recordRouteUsage(state, routeKey, 0)
-            return state
           })
           if (schedulerLease === null) {
             if (schedulerStatus === "pending") {
@@ -1200,10 +1316,6 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
               const task = (await readScheduler(schedulerFile, true)).tasks.find((entry) => entry.task_id === candidate.assignment_id)
               throw new Error("work package '" + candidate.assignment_id + "' cannot start: " + (task?.reason ?? "blocked"))
             }
-            await updateScheduler(schedulerFile, (state) => {
-              stopAssignment(state, candidate.assignment_id, null, "blocked", "no execution slot available under reserved capacity", new Date().toISOString())
-              return state
-            })
             throw new Error("no execution slot available: reserved verification/recovery capacity cannot be consumed by workers")
           }
           const stopSchedulerTask = async (status: "blocked" | "abandoned", reason: string) => {
@@ -1235,21 +1347,11 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
                 worktree = { path: created.worktree_path, cargoTargetDir: created.cargo_target_dir }
               }
             } catch (error) {
-              await stopSchedulerTask("blocked", "worktree creation failed: " + (error instanceof Error ? error.message : String(error)))
+              await requestStopSchedulerTask("blocked", "worktree creation failed: " + (error instanceof Error ? error.message : String(error)))
               throw error
             }
           }
           const sessionDirectory = worktree?.path ?? root
-
-          // Two-phase dispatch (T-11): persist the intent before any SDK call so
-          // a crash after session.create cannot cause a blind duplicate.
-          const dispatchNonce = randomUUID()
-          await updateWorkerRegistry(registryFile, (registry) => {
-            const current = registry.assignments.find((entry) => entry.assignment_id === args.assignment_id)
-            if (!current) throw new Error("unknown work package '" + args.assignment_id + "'")
-            if (current.status !== "ready") throw new Error("work package '" + args.assignment_id + "' is not ready for dispatch (status=" + current.status + ")")
-            return beginWorkPackageDispatch(registry, { assignmentID: current.assignment_id, dispatchNonce })
-          })
 
           let createdResult: any
           try {
@@ -1265,6 +1367,11 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
               title: "[assignment " + candidate.assignment_id + "] " + candidate.objective.slice(0, 72),
               agent: candidate.target_agent,
               permissions: compiledPermissions,
+              metadata: {
+                assignment_id: candidate.assignment_id,
+                dispatch_nonce: dispatchNonce,
+                lease_epoch: schedulerLease,
+              },
             }
             if (!worktree) createBody.parentID = parentID
             createdResult = await client.session.create({
@@ -1295,24 +1402,47 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
             throw new Error("session.create returned no child session ID")
           }
 
+          // Co-commit registry session identity and scheduler attachment under
+          // nested worker-registry.json.lock -> scheduler.json.lock.
           let prepared: { assignment: typeof candidate; sessionID: string; capability: unknown; permissions: Awaited<ReturnType<typeof dispatchPermissionSummary>> }
           try {
             prepared = await withWorkerRegistryLock(registryFile + ".lock", async () => {
-              const registry = await readWorkerRegistry(registryFile)
-              const current = registry.assignments.find((entry) => entry.assignment_id === args.assignment_id)
-              if (!current || current.target_agent !== candidate.target_agent) {
-                throw new Error("work package changed while the child session was being created; it is no longer dispatchable")
-              }
-              // Commit the exact intent nonce; a stale attempt cannot adopt this session.
-              const updated = commitWorkPackageDispatch(registry, {
-                assignmentID: current.assignment_id,
-                dispatchNonce,
-                sessionID,
-                agent: current.target_agent,
-                parentSessionID: parentID,
+              return withWorkerRegistryLock(schedulerFile + ".lock", async () => {
+                const registry = await readWorkerRegistry(registryFile)
+                const current = registry.assignments.find((entry) => entry.assignment_id === args.assignment_id)
+                if (!current || current.target_agent !== candidate.target_agent) {
+                  throw new Error("work package changed while the child session was being created; it is no longer dispatchable")
+                }
+                if (current.dispatch_lease_epoch !== undefined && current.dispatch_lease_epoch !== null
+                  && current.dispatch_lease_epoch !== schedulerLease) {
+                  throw new Error("STALE_LEASE_EPOCH: registry dispatch_lease_epoch=" + current.dispatch_lease_epoch + " does not match captured lease " + schedulerLease)
+                }
+                const state = await readScheduler(schedulerFile, true)
+                const task = state.tasks.find((entry) => entry.task_id === candidate.assignment_id)
+                if (!task || task.status !== "running" || !task.active_attempt) {
+                  throw new Error("STALE_LEASE_EPOCH: scheduler task '" + candidate.assignment_id + "' is no longer running at lease epoch " + schedulerLease)
+                }
+                if (task.lease_epoch !== schedulerLease || task.active_attempt.lease_epoch !== schedulerLease) {
+                  throw new Error("STALE_LEASE_EPOCH: scheduler task '" + candidate.assignment_id + "' lease epoch " + task.lease_epoch + " does not match captured lease " + schedulerLease)
+                }
+                if (task.active_attempt.session_id && task.active_attempt.session_id !== sessionID) {
+                  throw new Error("STALE_WORKER_ATTEMPT: scheduler task '" + candidate.assignment_id + "' already attached to session '" + task.active_attempt.session_id + "'")
+                }
+                // Compute both transitions before writing either store.
+                const updated = commitWorkPackageDispatch(registry, {
+                  assignmentID: current.assignment_id,
+                  dispatchNonce,
+                  dispatchLeaseEpoch: schedulerLease,
+                  sessionID,
+                  agent: current.target_agent,
+                  parentSessionID: parentID,
+                })
+                attachSession(state, candidate.assignment_id, schedulerLease!, sessionID, new Date().toISOString())
+                // Write registry first so startup can recover a crash before scheduler attachment.
+                await writeWorkerRegistry(registryFile, updated)
+                await writeScheduler(schedulerFile, state)
+                return { assignment: current, sessionID, capability, permissions }
               })
-              await writeWorkerRegistry(registryFile, updated)
-              return { assignment: current, sessionID, capability, permissions }
             })
           } catch (error) {
             let deleted = false
@@ -1327,14 +1457,6 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
             }
             throw error
           }
-          // The durable dispatch commit succeeded. The scheduler attempt keeps
-          // running: its slot represents the live child session and is released
-          // by the worker-registry plugin when the session reaches a terminal
-          // state. The session id is attached under the captured lease epoch.
-          await updateScheduler(schedulerFile, (state) => {
-            attachSession(state, candidate.assignment_id, schedulerLease!, sessionID, new Date().toISOString())
-            return state
-          })
           // Record the worker as a top-level OpenCode session at the worktree
           // directory (Phase 8): logical lineage is independent of parentID.
           if (worktree) {
@@ -1420,6 +1542,7 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
               assignment_id: prepared.assignment.assignment_id,
               target_agent: prepared.assignment.target_agent,
               session_id: prepared.sessionID,
+              lease_epoch: schedulerLease,
               parent_session_id: worktree ? null : parentID,
               logical_parent_session_id: parentID,
               worktree_path: worktree?.path ?? null,
