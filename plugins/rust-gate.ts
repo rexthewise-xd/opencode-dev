@@ -249,23 +249,23 @@ async function getActiveSliceState(root: string): Promise<SliceState> {
     return { hasActiveSlice: false, sliceId: null, filesByScope: {}, activeCount: -1 }
   }
 }
-async function canonicalTarget(root: string, raw: string): Promise<string> {
+async function canonicalTarget(root: string, raw: string, allowOutsideRoot = false): Promise<string> {
   const resolved = path.resolve(root, raw)
   const relative = path.relative(root, resolved)
-  if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+  if (!allowOutsideRoot && (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative))) {
     throw new Error("rust-gate: Refusing workspace-root or out-of-workspace mutation target: " + raw)
   }
   try {
     const real = await fs.realpath(resolved)
     const rel = path.relative(root, real)
-    if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) throw new Error("rust-gate: Symlink target escapes workspace: " + raw)
+    if (!allowOutsideRoot && (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel))) throw new Error("rust-gate: Symlink target escapes workspace: " + raw)
     return real
   } catch (err) {
     if ((err as any)?.code !== "ENOENT") throw err
     const realParent = await fs.realpath(path.dirname(resolved))
     const candidate = path.join(realParent, path.basename(resolved))
     const rel = path.relative(root, candidate)
-    if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) throw new Error("rust-gate: Mutation target escapes workspace: " + raw)
+    if (!allowOutsideRoot && (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel))) throw new Error("rust-gate: Mutation target escapes workspace: " + raw)
     return candidate
   }
 }
@@ -504,7 +504,7 @@ export default Plugin.define({
       }
       if (!rawTargets.length) throw new Error("rust-gate: Cannot authorize " + tool + ": no explicit file target was provided.")
       for (const raw of rawTargets) {
-        const file = await canonicalTarget(root, raw)
+        const file = await canonicalTarget(root, raw, agent === "root")
         try {
           if ((await fs.stat(file)).isDirectory()) throw new Error("rust-gate: Directory-wide mutation is denied: " + raw)
         } catch (err) {
@@ -533,6 +533,10 @@ export default Plugin.define({
         const capability = getAgentCapability(agent)
         if (!capability) {
           throw new Error("rust-gate: unregistered agent '" + agent + "' cannot mutate workspace files. Register its capability and explicit permissions first.")
+        }
+        if (agent === "root") {
+          const isOutside = !file.startsWith(`${root}${path.sep}`) && file !== root
+          if (isOutside) continue
         }
         if (agent === "root" && adminEscape) continue
         if (agent === "orchestrator") {

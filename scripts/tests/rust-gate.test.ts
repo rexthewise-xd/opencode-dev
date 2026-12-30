@@ -270,6 +270,23 @@ test("Orchestrator is limited to its declared state and STATUS files; Root has n
   })
 })
 
+test("Root can modify outside the workspace without OPENCODE_DEV_ADMIN, non-root cannot", async () => {
+  const outsideDir = mkdtempSync(join(tmpdir(), "rust-gate-outside-"))
+  const outsideFile = join(outsideDir, "note.txt")
+  try {
+    await withGate(async (before) => {
+      await expect(before({ sessionID: "root-out", agent: "root", tool: "write", input: { filePath: outsideFile } }))
+        .resolves.toBeUndefined()
+      await expect(before({ sessionID: "coder-out", agent: "coder", tool: "write", input: { filePath: outsideFile } }))
+        .rejects.toThrow("out-of-workspace mutation target")
+      await expect(before({ sessionID: "orch-out", agent: "orchestrator", tool: "write", input: { filePath: outsideFile } }))
+        .rejects.toThrow("out-of-workspace mutation target")
+    })
+  } finally {
+    rmSync(outsideDir, { recursive: true, force: true })
+  }
+})
+
 test("Root only regains full scope under the explicit admin escape hatch", async () => {
   const previous = process.env.OPENCODE_DEV_ADMIN
   process.env.OPENCODE_DEV_ADMIN = "1"

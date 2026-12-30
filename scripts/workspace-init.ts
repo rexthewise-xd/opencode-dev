@@ -103,11 +103,13 @@ function runCmd(
   cmd: string,
   args: string[],
   cwd: string,
-  timeoutMs = 120_000
+  timeoutMs = 120_000,
+  allowNetwork = false,
+  readOnlyPaths: string[] = []
 ): Promise<ExecResult> {
   // Every command here is project-controlled (git, cargo, formatters), so it
   // runs inside the OS-isolation boundary; the runner fails closed.
-  return runIsolated({ command: cmd, args, cwd, timeoutMs, env: cleanEnv() }).then((result) => ({
+  return runIsolated({ command: cmd, args, cwd, timeoutMs, env: cleanEnv(), allowNetwork, readOnlyPaths }).then((result) => ({
     code: result.code,
     stdout: result.stdout,
     stderr: result.stderr,
@@ -277,7 +279,7 @@ async function indexCodebaseMemory(dir: string): Promise<{ ok: boolean; detail: 
   if (!cbmBin) {
     return { ok: false, detail: `codebase-memory-mcp binary not found in standard paths or PATH` }
   }
-  const res = await runCmd(cbmBin, ["cli", "--quiet", "index_repository", "--repo-path", dir], dir, 120_000)
+  const res = await runCmd(cbmBin, ["cli", "--quiet", "index_repository", "--repo-path", dir], dir, 120_000, false, [cbmBin])
   if (res.code !== 0) {
     return { ok: false, detail: (res.stderr || res.stdout || res.error || "unknown error").trim() }
   }
@@ -292,7 +294,7 @@ async function warmLockdoc(dir: string): Promise<{ ok: boolean; detail: string }
   if (!lockdocBin) {
     return { ok: false, detail: `lockdoc binary not found in standard paths or PATH` }
   }
-  const res = await runCmd(lockdocBin, ["-C", dir, "deps"], dir, 180_000)
+  const res = await runCmd(lockdocBin, ["-C", dir, "deps"], dir, 180_000, false, [lockdocBin])
   if (res.code !== 0) {
     return { ok: false, detail: (res.stderr || res.stdout || res.error || "unknown error").trim() }
   }
@@ -941,8 +943,8 @@ async function runModeBScaffold(dir: string, arch: Archetype, explicitName?: str
     }
   }
 
-  // 6. Generate Cargo.lock & verify compilation (600s timeout)
-  const checkRes = await runCmd("cargo", ["check", "--workspace"], dir, 600_000)
+  // 6. Generate Cargo.lock & verify compilation (600s timeout; needs index network access on fresh scaffold)
+  const checkRes = await runCmd("cargo", ["check", "--workspace"], dir, 600_000, true)
   if (checkRes.code !== 0) {
     throw new Error(
       `cargo check --workspace failed:\n${checkRes.stderr || checkRes.stdout}\nSwitch to \`root\` to diagnose.`
