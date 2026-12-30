@@ -73,3 +73,55 @@ test("agent profiles never grant shell or execute to constrained workers", async
     }
   }
 })
+
+test("every registered profile declares description, mode, model, and role contract", async () => {
+  const dir = join(configRoot, "agents")
+  const profiles = (await readdir(dir)).filter((name) => name.endsWith(".md")).sort()
+  expect(profiles).toEqual([
+    "builder.md", "coder.md", "explorer.md", "orchestrator.md",
+    "producer.md", "reviewer.md", "root.md", "verifier.md",
+  ])
+  for (const file of profiles) {
+    const text = await readFile(join(dir, file), "utf8")
+    const frontmatter = text.split("---", 3)[1] ?? ""
+    expect(frontmatter).toMatch(/^description: .+/m)
+    expect(frontmatter).toMatch(/^mode: (primary|subagent)$/m)
+    expect(frontmatter).toMatch(/^model: gproxy\/[a-z]+$/m)
+    const body = text.split("---").slice(2).join("---")
+    expect(body).toContain("## Role Contract")
+  }
+})
+
+test("verifier and reviewer remain distinct and reference immutable attempt identity", async () => {
+  const verifier = await profile("verifier")
+  const reviewer = await profile("reviewer")
+  expect(verifier).toContain("harness_verify")
+  expect(reviewer).not.toContain('action: "harness_verify"')
+  for (const text of [verifier, reviewer]) {
+    expect(text).toContain("expected_worker_session_id")
+    expect(text).toContain("expected_lease_epoch")
+    expect(text).toContain("harness_record_verification")
+  }
+})
+
+test("ineffective MCP rules are removed from execute-denied worker profiles", async () => {
+  for (const name of ["explorer", "verifier", "reviewer"]) {
+    const text = await profile(name)
+    for (const prefix of ["codebase-memory", "lockdoc", "context7"]) {
+      expect(rule(text, prefix + "*")).toEqual([])
+      expect(rule(text, prefix + "_*")).toEqual([])
+    }
+    expect(rule(text, "execute")).toContainEqual({ resource: "*", effect: "deny" })
+  }
+})
+
+test("restricted worker profiles deny unsafe built-in grep", async () => {
+  for (const name of ["builder", "coder", "explorer", "producer", "reviewer", "verifier"]) {
+    const text = await profile(name)
+    const grepRules = rule(text, "grep")
+    expect(grepRules.some((entry) => entry.effect === "allow")).toBe(false)
+    if (["builder", "explorer", "verifier"].includes(name)) {
+      expect(grepRules).toContainEqual({ resource: "*", effect: "deny" })
+    }
+  }
+})

@@ -94,6 +94,24 @@ export function assertWorkerRegistryShape(value: unknown): asserts value is Reco
         || typeof assignment.worker_result.submitted_by !== "string"
         || assignment.worker_result.submitted_by !== assignment.claimed_session_id
       ))
+      || (assignment.worker_self_checks !== undefined && (!Array.isArray(assignment.worker_self_checks)
+        || assignment.worker_self_checks.length > 10
+        || !assignment.worker_self_checks.every((check: any) =>
+          check && typeof check === "object"
+          && typeof check.check_id === "string" && check.check_id.length > 0
+          && typeof check.assignment_id === "string" && check.assignment_id === assignment.assignment_id
+          && typeof check.session_id === "string" && check.session_id.length > 0
+          && typeof check.agent === "string" && check.agent.length > 0
+          && Number.isInteger(check.lease_epoch) && check.lease_epoch >= 1
+          && (check.mode === "compile" || check.mode === "fmt")
+          && typeof check.package_scope === "string" && check.package_scope.length > 0
+          && typeof check.command === "string" && check.command.length > 0
+          && typeof check.started_at === "string"
+          && typeof check.completed_at === "string"
+          && Number.isFinite(check.duration_ms) && check.duration_ms >= 0
+          && Number.isInteger(check.exit_code)
+          && ["passed", "failed", "timeout", "error"].includes(check.outcome)
+          && typeof check.diagnostic_excerpt === "string" && check.diagnostic_excerpt.length <= 2_000)))
       || (assignment.verification_outcome !== undefined && assignment.verification_outcome !== null && !["pass", "fail"].includes(assignment.verification_outcome))
       || (assignment.verification_evidence !== undefined && (!Array.isArray(assignment.verification_evidence) || !assignment.verification_evidence.every((entry: unknown) => typeof entry === "string")))
       || (assignment.verified_by !== undefined && assignment.verified_by !== null && typeof assignment.verified_by !== "string")

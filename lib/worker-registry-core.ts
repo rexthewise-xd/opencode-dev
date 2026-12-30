@@ -34,6 +34,23 @@ export interface WorkPackageResult {
   submitted_by: string
 }
 
+export interface WorkerSelfCheckRecord {
+  check_id: string
+  assignment_id: string
+  session_id: string
+  agent: string
+  lease_epoch: number
+  mode: "compile" | "fmt"
+  package_scope: string
+  command: string
+  started_at: string
+  completed_at: string
+  duration_ms: number
+  exit_code: number
+  outcome: "passed" | "failed" | "timeout" | "error"
+  diagnostic_excerpt: string
+}
+
 export interface WorkPackageRecord {
   assignment_id: string
   target_agent: string
@@ -55,6 +72,7 @@ export interface WorkPackageRecord {
   dispatch_ambiguous_reason?: string | null
   claimed_session_id: string | null
   worker_result?: WorkPackageResult | null
+  worker_self_checks?: WorkerSelfCheckRecord[]
   verification_outcome?: "pass" | "fail" | null
   verification_evidence?: string[]
   verified_by?: string | null
@@ -626,6 +644,57 @@ export function submitWorkPackageResult(
   const assignments = current.assignments.map((entry) => entry.assignment_id === input.assignmentID
     ? { ...entry, worker_result: workerResult, updated_at: now }
     : entry)
+  return { ...current, version: 3, updated_at: now, assignments }
+}
+
+const MAX_SELF_CHECKS_PER_ASSIGNMENT = 10
+const MAX_SELF_CHECK_DIAGNOSTIC_CHARS = 2_000
+
+/**
+ * Append a bounded worker self-check record to a claimed assignment.
+ * Strictly separated from authoritative verification: never mutates status,
+ * verification_outcome, verification_evidence, verified_by, or lease state.
+ */
+export function recordWorkPackageSelfCheck(
+  current: WorkerRegistry,
+  input: WorkerSelfCheckRecord,
+  now = new Date().toISOString(),
+): WorkerRegistry {
+  const assignment = current.assignments.find((entry) => entry.assignment_id === input.assignment_id)
+  if (!assignment) throw new Error("self-check references unknown assignment '" + input.assignment_id + "'")
+  if (assignment.status !== "claimed") {
+    throw new Error("assignment '" + input.assignment_id + "' is not active/claimed for self-check (status=" + assignment.status + ")")
+  }
+  const agent = String(input.agent ?? "").trim().toLowerCase()
+  const capability = getAgentCapability(agent)
+  if (!capability?.sliceScopes.length) {
+    throw new Error("agent '" + agent + "' is not authorized to record worker self-checks")
+  }
+  if (assignment.target_agent !== agent || assignment.claimed_session_id !== input.session_id) {
+    throw new Error("STALE_WORKER_ATTEMPT: self-check identity does not match the claimed assignment session")
+  }
+  if (!Number.isInteger(input.lease_epoch) || input.lease_epoch < 1) {
+    throw new Error("self-check requires a positive integer lease_epoch")
+  }
+  if (assignment.dispatch_lease_epoch !== null && assignment.dispatch_lease_epoch !== undefined
+    && assignment.dispatch_lease_epoch !== input.lease_epoch) {
+    throw new Error("STALE_LEASE_EPOCH: self-check expected lease epoch " + assignment.dispatch_lease_epoch + ", got " + input.lease_epoch)
+  }
+  const worker = current.workers.find((entry) => entry.session_id === input.session_id)
+  if (worker && ["stale", "failed", "interrupted", "deleted"].includes(worker.status)) {
+    throw new Error("STALE_WORKER_ATTEMPT: worker session '" + input.session_id + "' is " + worker.status)
+  }
+  const record: WorkerSelfCheckRecord = {
+    ...input,
+    agent,
+    diagnostic_excerpt: String(input.diagnostic_excerpt ?? "").slice(0, MAX_SELF_CHECK_DIAGNOSTIC_CHARS),
+  }
+  const assignments = current.assignments.map((entry) => {
+    if (entry.assignment_id !== input.assignment_id) return entry
+    const existing = Array.isArray(entry.worker_self_checks) ? entry.worker_self_checks : []
+    const nextChecks = [...existing, record].slice(-MAX_SELF_CHECKS_PER_ASSIGNMENT)
+    return { ...entry, worker_self_checks: nextChecks, updated_at: now }
+  })
   return { ...current, version: 3, updated_at: now, assignments }
 }
 

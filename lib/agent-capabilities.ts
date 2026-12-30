@@ -8,10 +8,14 @@
  */
 export type InspectionOperation = "file_info" | "git_status" | "diff_stat"
 
+export type ReadOnlyTool = "glob" | "ast_grep_search" | "lsp"
+
 export interface AgentCapability {
   description: string
   responsibilities: readonly string[]
   inspectionOperations: readonly InspectionOperation[]
+  readOnlyTools: readonly ReadOnlyTool[]
+  approvedSkills: readonly string[]
   sliceScopes: readonly string[]
   mayDelegate: boolean
   canVerify: boolean
@@ -34,6 +38,8 @@ export interface RoleInstance {
   assignment_id: string
   profile_name: string
   capabilities: readonly ComposableCapability[]
+  read_only_tools: readonly ReadOnlyTool[]
+  approved_skills: readonly string[]
   writable_paths: readonly string[]
   lease_epoch: number
 }
@@ -50,71 +56,118 @@ const REPOSITORY_INSPECTION: readonly InspectionOperation[] = ["file_info", "git
 export const AGENT_CAPABILITIES: Readonly<Record<string, AgentCapability>> = {
   root: {
     description: "Administrative harness maintainer and escalation authority.",
-    responsibilities: ["Maintain harness configuration and plugins", "Resolve authorized policy and dependency changes", "Handle escalations"],
+    responsibilities: [
+      "Maintain OpenCode configuration, plugins, skills, and authorized dependency manifests",
+      "Resolve escalations and policy changes under human authorization",
+      "Delegate feature/slice delivery to Orchestrator instead of acting as an ordinary implementer",
+    ],
     inspectionOperations: REPOSITORY_INSPECTION,
+    readOnlyTools: ["glob", "ast_grep_search", "lsp"],
+    approvedSkills: [],
     sliceScopes: [],
     mayDelegate: true,
     canVerify: false,
     deniedPathClasses: [],
   },
   orchestrator: {
-    description: "Coordinate work packages, dependencies and slice lifecycle; do not implement workspace code.",
-    responsibilities: ["Interpret the requested outcome", "Plan and dispatch bounded work packages", "Maintain slice state and concise handoffs", "Escalate blockers"],
+    description: "Workforce coordinator for slice lifecycle, work-package preflight, dispatch, and handoffs; never implements workspace code.",
+    responsibilities: [
+      "Decompose tasks into bounded work packages with exact writable paths and acceptance criteria",
+      "Preflight and dispatch assignments via harness_validate_assignment and harness_dispatch_assignment",
+      "Manage slice lifecycle via harness_transition_slice and close unstarted/blocked packages via harness_close_assignment",
+      "Capture immutable attempt identity (session_id, lease_epoch) for independent verification and consolidate handoffs",
+    ],
     inspectionOperations: READ_ONLY_INSPECTION,
+    readOnlyTools: [],
+    approvedSkills: [],
     sliceScopes: [],
     mayDelegate: true,
     canVerify: false,
     deniedPathClasses: ["cargo_manifests", "secrets"],
   },
   explorer: {
-    description: "Read-only codebase, dependency and architecture investigation.",
-    responsibilities: ["Locate exact files and symbols", "Gather focused evidence and line references", "Report uncertainty and blockers"],
+    description: "Read-only codebase, dependency, and architecture investigation.",
+    responsibilities: [
+      "Locate exact file:line targets, symbol signatures, and dependency evidence",
+      "Report grounded findings, uncertainty, and missing capabilities without editing or running shell commands",
+    ],
     inspectionOperations: READ_ONLY_INSPECTION,
+    readOnlyTools: ["glob", "ast_grep_search", "lsp"],
+    approvedSkills: [],
     sliceScopes: [],
     mayDelegate: false,
     canVerify: false,
     deniedPathClasses: ["cargo_manifests", "secrets"],
   },
   producer: {
-    description: "Research, product and design planning without workspace implementation.",
-    responsibilities: ["Research and synthesize requirements", "Produce decision-ready plans and briefs", "Identify open questions"],
+    description: "Read-only documentation planning for vertical slices and design plans; no source access or implementation.",
+    responsibilities: [
+      "Read docs/** and author slice/plan Markdown in docs/slices/ and .opencode/plans/",
+      "Distinguish sourced facts, inferences, and open questions without inspecting source files or running builds",
+    ],
     inspectionOperations: READ_ONLY_INSPECTION,
+    readOnlyTools: [],
+    approvedSkills: [],
     sliceScopes: [],
     mayDelegate: false,
     canVerify: false,
     deniedPathClasses: ["cargo_manifests", "secrets"],
   },
   coder: {
-    description: "Production implementation on explicitly assigned source files.",
-    responsibilities: ["Implement production logic", "Run only permitted package-scoped checks", "Escalate tests, formatting or policy work outside its scope"],
+    description: "Production code implementer on explicitly assigned source files; never edits tests or manifests.",
+    responsibilities: [
+      "Claim exact assigned_files via harness_claim before the first mutation",
+      "Implement production logic strictly inside claimed paths and submit structured results via harness_submit_result",
+      "Report failures, blockers, and out-of-scope edits instead of modifying forbidden files",
+    ],
     inspectionOperations: READ_ONLY_INSPECTION,
+    readOnlyTools: ["lsp", "ast_grep_search"],
+    approvedSkills: ["rust-impl", "cross-target"],
     sliceScopes: ["assigned_files"],
     mayDelegate: false,
     canVerify: false,
     deniedPathClasses: ["cargo_manifests", "secrets", "harness_metadata", "test_files", "project_docs"],
   },
   builder: {
-    description: "Test implementation and explicitly assigned scaffolding.",
-    responsibilities: ["Implement assigned tests and scaffolding", "Run permitted compile/format checks", "Escalate production changes and test execution outside its scope"],
+    description: "Test and scaffolding implementer on explicitly assigned test/scaffolding files.",
+    responsibilities: [
+      "Claim exact builder_files/test_files/scaffolding_files via harness_claim before the first mutation",
+      "Author tests and compiling stubs strictly inside claimed paths and submit structured results via harness_submit_result",
+      "Escalate production logic changes, manifest edits, and permission denials",
+    ],
     inspectionOperations: READ_ONLY_INSPECTION,
+    readOnlyTools: ["glob", "lsp", "ast_grep_search"],
+    approvedSkills: ["rust-tdd", "bevy-tdd", "dioxus-tdd"],
     sliceScopes: ["builder_files", "test_files", "scaffolding_files"],
     mayDelegate: false,
     canVerify: false,
     deniedPathClasses: ["cargo_manifests", "secrets", "harness_metadata", "project_docs"],
   },
   verifier: {
-    description: "Read-only verification and evidence collection.",
-    responsibilities: ["Run assigned verification gates", "Report exact command outcomes and diagnostics", "Never edit workspace files"],
+    description: "Independent read-only verification gate agent executing assigned checks and recording PASS/FAIL evidence.",
+    responsibilities: [
+      "Run assigned verification gates (preferring harness_verify) without trusting implementer claims",
+      "Record PASS/FAIL via harness_record_verification bound to exact expected_worker_session_id and expected_lease_epoch",
+      "Never edit workspace files or record PASS when required checks failed or were skipped",
+    ],
     inspectionOperations: REPOSITORY_INSPECTION,
+    readOnlyTools: ["glob", "ast_grep_search"],
+    approvedSkills: [],
     sliceScopes: [],
     mayDelegate: false,
     canVerify: true,
     deniedPathClasses: ["cargo_manifests", "secrets"],
   },
   reviewer: {
-    description: "Read-only change review and acceptance assessment.",
-    responsibilities: ["Review the exact change set", "Identify correctness and maintainability risks", "Return evidence-backed findings"],
+    description: "Independent read-only code and design review agent inspecting exact diffs and acceptance risks.",
+    responsibilities: [
+      "Inspect exact change sets, patches, and architectural/maintainability risks against acceptance criteria",
+      "Cite file:line findings without editing files or substituting for build/test verification",
+      "Record PASS/FAIL via harness_record_verification only when assigned as verification_agent, bound to exact attempt identity",
+    ],
     inspectionOperations: REPOSITORY_INSPECTION,
+    readOnlyTools: [],
+    approvedSkills: [],
     sliceScopes: [],
     mayDelegate: false,
     canVerify: true,
@@ -196,6 +249,8 @@ export function describeAgentCapability(agent: string): Record<string, unknown> 
     description: capability.description,
     responsibilities: capability.responsibilities,
     inspection_operations: capability.inspectionOperations,
+    dispatched_read_only_tools: capability.readOnlyTools,
+    dispatched_approved_skills: capability.approvedSkills,
     slice_scopes: capability.sliceScopes,
     may_delegate: capability.mayDelegate,
     can_verify: capability.canVerify,
@@ -256,6 +311,8 @@ export function createRoleInstance(input: {
     assignment_id: input.assignment_id,
     profile_name: profile,
     capabilities: [...new Set(requested)],
+    read_only_tools: [...registered.readOnlyTools],
+    approved_skills: [...registered.approvedSkills],
     writable_paths: [...input.writable_paths],
     lease_epoch: input.lease_epoch,
   }
@@ -264,7 +321,9 @@ export function createRoleInstance(input: {
 /**
  * Compile narrow defense-in-depth OpenCode session permissions (last-match wins
  * per Gate 0 T-03). Starts with catch-all deny, denies subagent/execute/
- * session.move, and allows only exact assigned writable_paths plus harness tools.
+ * session.move/shell/ast_grep_replace, allows read, approved read-only
+ * inspection tools, exact approved skills, harness tools, and exact assigned
+ * writable_paths for writers.
  */
 export function compileRoleSessionPermissions(role: RoleInstance): CompiledPermissionRule[] {
   const rules: CompiledPermissionRule[] = [
@@ -272,13 +331,26 @@ export function compileRoleSessionPermissions(role: RoleInstance): CompiledPermi
     { action: "subagent", resource: "*", effect: "deny" },
     { action: "execute", resource: "*", effect: "deny" },
     { action: "session.move", resource: "*", effect: "deny" },
+    { action: "shell", resource: "*", effect: "deny" },
+    { action: "grep", resource: "*", effect: "deny" },
+    { action: "ast_grep_replace", resource: "*", effect: "deny" },
     { action: "read", resource: "*", effect: "allow" },
     { action: "harness_context", resource: "*", effect: "allow" },
     { action: "harness_inspect", resource: "*", effect: "allow" },
   ]
+  for (const tool of role.read_only_tools) {
+    rules.push({ action: tool, resource: "*", effect: "allow" })
+  }
+  for (const skill of role.approved_skills) {
+    if (!skill || skill === "*" || skill.includes("*")) {
+      throw new Error("BLOCKED: wildcard or empty skill grant is forbidden: '" + skill + "'")
+    }
+    rules.push({ action: "skill", resource: skill, effect: "allow" })
+  }
   const mayWrite = role.capabilities.includes("edit_assigned_files") || role.capabilities.includes("edit_test_and_scaffolding")
   if (mayWrite) {
     rules.push({ action: "harness_claim", resource: "*", effect: "allow" })
+    rules.push({ action: "harness_check", resource: "*", effect: "allow" })
     rules.push({ action: "harness_submit_result", resource: "*", effect: "allow" })
     for (const p of role.writable_paths) {
       rules.push({ action: "edit", resource: p, effect: "allow" })

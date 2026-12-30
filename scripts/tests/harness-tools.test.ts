@@ -892,6 +892,7 @@ test("OpenCode v2 setup registers every harness tool and enforces the named perm
 
     const names = registered.map((definition) => definition.name).sort()
     expect(names).toEqual([
+      "harness_check",
       "harness_claim",
       "harness_close_assignment",
       "harness_context",

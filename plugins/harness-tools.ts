@@ -1,14 +1,16 @@
 import { Plugin } from "@opencode/plugin"
 import { z } from "zod"
 import { existsSync } from "node:fs"
-import { readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises"
+import { mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
-import { homedir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { AGENT_CAPABILITIES, compileRoleSessionPermissions, createRoleInstance, describeAgentCapability, getAgentCapability } from "../lib/agent-capabilities"
 import { parseSliceAuthorization } from "../lib/slice-policy"
-import { abandonWorkPackage, assignmentHoldsFiles, beginWorkPackageDispatch, claimWorkerFiles, commitWorkPackageDispatch, coordinatorSessionLineage, dispatchWorkPackage, failWorkPackageDispatch, markWorkPackageDispatchAmbiguous, recordWorkPackageVerification, registerWorkPackage, submitWorkPackageResult } from "../lib/worker-registry-core"
+import { abandonWorkPackage, assignmentHoldsFiles, beginWorkPackageDispatch, claimWorkerFiles, commitWorkPackageDispatch, coordinatorSessionLineage, dispatchWorkPackage, failWorkPackageDispatch, markWorkPackageDispatchAmbiguous, recordWorkPackageSelfCheck, recordWorkPackageVerification, registerWorkPackage, submitWorkPackageResult, type WorkerSelfCheckRecord } from "../lib/worker-registry-core"
 import { parseSliceLifecycle, transitionSliceLifecycle } from "../lib/slice-lifecycle"
 import { createHash, randomUUID } from "node:crypto"
+import { mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { readWorkerRegistry, updateWorkerRegistry, withWorkerRegistryLock, writeWorkerRegistry } from "../lib/worker-registry-store"
 import { updateScheduler, readScheduler, writeScheduler } from "../lib/scheduler-store"
 import { admitAssignment, attachSession, canAdmitRouteCapacity, readyQueue, recordRouteUsage, requestStopAssignment, runningSlots, settleVerification, startAssignment, stopAssignment } from "../lib/scheduler-core"
@@ -18,7 +20,7 @@ import { validateWorkPackage } from "../lib/work-package"
 import { checkOpenCodeRuntimeContract, createOpenCodeV2Adapter, MINIMUM_OPENCODE_RUNTIME_VERSION, SUPPORTED_OPENCODE_RUNTIME_MAJOR } from "../lib/open-code-runtime"
 import { runWorkspaceVerify } from "../scripts/workspace-verify"
 import { runIsolated } from "../lib/os-isolation-runner"
-import { attachTopLevelWorktreeSession, createAssignmentWorktree, safeRemoveWorktree, worktreeStatePath } from "../lib/worktree-manager"
+import { attachTopLevelWorktreeSession, createAssignmentWorktree, readWorktreeRegistry, safeRemoveWorktree, worktreeStatePath } from "../lib/worktree-manager"
 
 type Loose = Record<string, any>
 
@@ -41,6 +43,7 @@ const HARNESS_TOOL_NAMES = [
   "harness_validate_assignment",
   "harness_dispatch_assignment",
   "harness_claim",
+  "harness_check",
   "harness_submit_result",
   "harness_record_verification",
   "harness_close_assignment",
@@ -454,7 +457,7 @@ async function runHarnessDoctor(
     const declared = await inspectDeclaredPermissions(agent, configRoot)
     const required = ["harness_context", "harness_inspect"]
     if (capability.mayDelegate) required.push("harness_validate_assignment", "harness_dispatch_assignment", "harness_close_assignment", "harness_transition_slice", "harness_doctor")
-    if (capability.sliceScopes.length) required.push("harness_claim", "harness_submit_result")
+    if (capability.sliceScopes.length) required.push("harness_claim", "harness_check", "harness_submit_result")
     if (capability.canVerify) required.push("harness_record_verification")
     if (agent === "verifier") required.push("harness_verify")
     const missing = required.filter((action) => !(declared.profile.actions?.[action]?.allow ?? []).includes("*"))
@@ -653,6 +656,99 @@ async function validateWritableTargets(root: string, paths: string[]): Promise<v
       }
     }
   }
+}
+
+function cleanSelfCheckEnv(targetDir: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  delete env.ARGV0
+  delete env.LD_LIBRARY_PATH
+  env.CARGO_HOME = env.CARGO_HOME || "/home/rex/.local/share/cargo"
+  env.RUSTUP_HOME = env.RUSTUP_HOME || "/home/rex/.local/share/rustup"
+  env.CARGO_TARGET_DIR = targetDir
+  env.CARGO_TERM_COLOR = "never"
+  return env
+}
+
+const SELF_CHECK_PACKAGE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
+const SELF_CHECK_TIMEOUT_MS = 120_000
+const SELF_CHECK_EXCERPT_CHARS = 2_000
+
+async function listCargoWorkspacePackages(root: string): Promise<Set<string>> {
+  const packages = new Set<string>()
+  const readTomlPackageName = async (file: string): Promise<string | null> => {
+    try {
+      const content = await readFile(file, "utf8")
+      let inPackage = false
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (trimmed.startsWith("[")) {
+          inPackage = trimmed === "[package]"
+          continue
+        }
+        if (inPackage) {
+          const m = trimmed.match(/^name\s*=\s*"([^"]+)"/)
+          if (m?.[1]) return m[1]
+        }
+      }
+    } catch {
+      /* ignore missing/unreadable Cargo.toml */
+    }
+    return null
+  }
+  const rootManifest = join(root, "Cargo.toml")
+  const rootName = await readTomlPackageName(rootManifest)
+  if (rootName) packages.add(rootName)
+  // Discover workspace member crates from [workspace] members in root Cargo.toml.
+  try {
+    const content = await readFile(rootManifest, "utf8")
+    const membersMatch = content.match(/members\s*=\s*\[([\s\S]*?)\]/)
+    if (membersMatch?.[1]) {
+      const entries = [...membersMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1])
+      for (const entry of entries) {
+        if (entry.includes("*")) {
+          const parent = entry.replace(/\/?\*+.*$/, "")
+          const baseDir = resolve(root, parent || ".")
+          const relBase = relative(root, baseDir)
+          if (relBase.startsWith("..") || isAbsolute(relBase)) continue
+          try {
+            for (const ent of await readdir(baseDir, { withFileTypes: true })) {
+              if (!ent.isDirectory()) continue
+              const memberName = await readTomlPackageName(join(baseDir, ent.name, "Cargo.toml"))
+              if (memberName) packages.add(memberName)
+            }
+          } catch {
+            /* ignore missing dir */
+          }
+        } else {
+          const memberDir = resolve(root, entry)
+          const relMember = relative(root, memberDir)
+          if (relMember.startsWith("..") || isAbsolute(relMember)) continue
+          const memberName = await readTomlPackageName(join(memberDir, "Cargo.toml"))
+          if (memberName) packages.add(memberName)
+        }
+      }
+    }
+  } catch {
+    /* not a workspace or unreadable */
+  }
+  return packages
+}
+
+function buildSelfCheckCommand(mode: "compile" | "fmt", packageName?: string): { command: string; args: string[]; label: string } {
+  if (mode === "fmt") {
+    return { command: "cargo", args: ["fmt", "--all", "--", "--check"], label: "cargo fmt --all -- --check" }
+  }
+  const args = ["check", "--locked", "--offline"]
+  if (packageName) args.push("--package", packageName)
+  return { command: "cargo", args, label: ["cargo", ...args].join(" ") }
+}
+
+function formatSelfCheckExcerpt(stdout: string, stderr: string): string {
+  const combined = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n")
+  if (!combined) return ""
+  return combined.length <= SELF_CHECK_EXCERPT_CHARS
+    ? combined
+    : combined.slice(0, SELF_CHECK_EXCERPT_CHARS - 20) + "\n… (truncated)"
 }
 
 export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
@@ -945,6 +1041,161 @@ export function createHarnessToolHooks(input: any, optionsOverride: any = {}) {
             target_environment: targetEnvironment,
             note: "Preflight passed and the exact package was registered atomically. Files are not yet worker-owned; the target worker must call harness_claim with this assignment ID and the exact complete writable_paths before its first mutation.",
           }, 12_000)
+        },
+      }),
+
+      harness_check: harnessTool({
+        description: "Run an isolated, deterministic worker self-check ('compile' or 'fmt') on the active claimed assignment's worktree. Coder/Builder only. Source is mounted read-only with a disposable CARGO_TARGET_DIR; network and host credentials are denied. Results are persisted separately in worker_self_checks and NEVER constitute acceptance verification or write last-verify.txt.",
+        args: {
+          assignment_id: z.string().min(1).max(120),
+          mode: z.enum(["compile", "fmt"]),
+          package_name: z.string().optional(),
+        },
+        async execute(args, context) {
+          const agent = String(context.agent ?? "unknown").toLowerCase()
+          const capability = getAgentCapability(agent)
+          if (!capability?.sliceScopes.length) {
+            throw new Error("harness_check is reserved for active claimed coder and builder workers")
+          }
+          const sessionID = String(context.sessionID ?? "").trim()
+          if (!sessionID) throw new Error("harness_check requires an authenticated worker session ID")
+          const mode = args.mode as "compile" | "fmt"
+          if (mode !== "compile" && mode !== "fmt") {
+            throw new Error("unsupported self-check mode: " + String(args.mode))
+          }
+          const rawPkg = args.package_name === undefined ? "" : String(args.package_name).trim()
+          if (rawPkg && !SELF_CHECK_PACKAGE_RE.test(rawPkg)) {
+            throw new Error("package_name must contain only letters, digits, underscores or hyphens")
+          }
+          if (mode === "fmt" && rawPkg) {
+            throw new Error("fmt mode checks the whole workspace (--all) and does not accept package_name")
+          }
+
+          const root = await workspaceRoot(context)
+          const registryFile = resolve(root, ".opencode", "state", "worker-registry.json")
+
+          // Verify authorization, active claimed state, role, session, lease epoch, and worktree binding.
+          const currentRegistry = await readWorkerRegistry(registryFile)
+          const assignment = currentRegistry.assignments.find((entry) => entry.assignment_id === args.assignment_id)
+          if (!assignment) throw new Error("self-check references unknown assignment '" + args.assignment_id + "'")
+          if (assignment.status !== "claimed") {
+            throw new Error("assignment '" + args.assignment_id + "' is not active/claimed for self-check (status=" + assignment.status + ")")
+          }
+          if (assignment.target_agent !== agent || assignment.claimed_session_id !== sessionID) {
+            throw new Error("STALE_WORKER_ATTEMPT: caller session '" + sessionID + "' (" + agent + ") does not match claimed assignment '" + args.assignment_id + "'")
+          }
+          const leaseEpoch = assignment.dispatch_lease_epoch
+          if (!Number.isInteger(leaseEpoch) || (leaseEpoch ?? 0) < 1) {
+            throw new Error("STALE_LEASE_EPOCH: assignment '" + args.assignment_id + "' has no valid active lease epoch")
+          }
+          const worker = currentRegistry.workers.find((entry) => entry.session_id === sessionID)
+          if (worker && ["stale", "failed", "interrupted", "deleted"].includes(worker.status)) {
+            throw new Error("STALE_WORKER_ATTEMPT: worker session '" + sessionID + "' is " + worker.status)
+          }
+
+          // When the assignment owns a dedicated worktree, caller context must match that exact worktree.
+          if (existsSync(worktreeStatePath(root))) {
+            try {
+              const wtRegistry = await readWorktreeRegistry(root)
+              const wtRecord = wtRegistry.worktrees.find((w) => w.assignment_id === args.assignment_id)
+              if (wtRecord) {
+                const expectedWt = await canonicalRoot(resolve(wtRecord.worktree_path))
+                if (expectedWt !== root) {
+                  throw new Error("WORKTREE_MISMATCH: assignment '" + args.assignment_id + "' is bound to worktree '" + expectedWt + "', not '" + root + "'")
+                }
+              }
+            } catch (error) {
+              if (error instanceof Error && error.message.startsWith("WORKTREE_MISMATCH:")) throw error
+            }
+          }
+
+          // Validate requested package against the actual Cargo workspace before spawning.
+          if (mode === "compile" && rawPkg) {
+            const knownPackages = await listCargoWorkspacePackages(root)
+            if (!knownPackages.has(rawPkg)) {
+              throw new Error("unknown or out-of-scope package '" + rawPkg + "' for assignment workspace")
+            }
+          }
+
+          const spec = buildSelfCheckCommand(mode, rawPkg || undefined)
+          const checkID = "chk-" + randomUUID().slice(0, 12)
+          const startedAt = new Date().toISOString()
+          const startedMs = Date.now()
+          const selfCheckRunner = typeof options.selfCheckRunner === "function" ? options.selfCheckRunner : runIsolated
+
+          // Serialize concurrent self-checks per worktree and run with source tree mounted READ-ONLY
+          // and a disposable CARGO_TARGET_DIR outside the workspace so authoritative source stays untouched.
+          const lockFile = resolve(root, ".opencode", "state", "harness-check.lock")
+          const execResult = await withWorkerRegistryLock(lockFile, async () => {
+            const targetDir = await mkdtemp(join(tmpdir(), "oc-selfcheck-target-"))
+            try {
+              return await selfCheckRunner({
+                command: spec.command,
+                args: spec.args,
+                cwd: root,
+                readOnlyWorkspace: true,
+                writablePaths: [targetDir],
+                allowNetwork: false,
+                timeoutMs: SELF_CHECK_TIMEOUT_MS,
+                env: cleanSelfCheckEnv(targetDir),
+                signal: context?.signal,
+              })
+            } finally {
+              await rm(targetDir, { recursive: true, force: true })
+            }
+          })
+
+          const completedAt = new Date().toISOString()
+          const durationMs = Date.now() - startedMs
+          const stderr = String(execResult?.stderr ?? "")
+          const stdout = String(execResult?.stdout ?? "")
+          const exitCode = Number.isInteger(execResult?.code) ? execResult.code : -1
+          const timedOut = stderr.includes("[timed out after")
+          const sandboxError = stderr.includes("os-isolation-runner:")
+          const outcome: WorkerSelfCheckRecord["outcome"] = exitCode === 0
+            ? "passed"
+            : timedOut
+              ? "timeout"
+              : sandboxError
+                ? "error"
+                : "failed"
+
+          const record: WorkerSelfCheckRecord = {
+            check_id: checkID,
+            assignment_id: args.assignment_id,
+            session_id: sessionID,
+            agent,
+            lease_epoch: leaseEpoch as number,
+            mode,
+            package_scope: mode === "fmt" ? "workspace" : (rawPkg || "workspace"),
+            command: spec.label,
+            started_at: startedAt,
+            completed_at: completedAt,
+            duration_ms: durationMs,
+            exit_code: exitCode,
+            outcome,
+            diagnostic_excerpt: formatSelfCheckExcerpt(stdout, stderr),
+          }
+
+          await updateWorkerRegistry(registryFile, (current) => recordWorkPackageSelfCheck(current, record, completedAt))
+
+          return boundedOutput({
+            kind: "worker_self_check",
+            authoritative_verification: false,
+            check_id: record.check_id,
+            assignment_id: record.assignment_id,
+            session_id: record.session_id,
+            lease_epoch: record.lease_epoch,
+            mode: record.mode,
+            package_scope: record.package_scope,
+            command: record.command,
+            outcome: record.outcome,
+            exit_code: record.exit_code,
+            duration_ms: record.duration_ms,
+            isolated: Boolean(execResult?.isolated),
+            diagnostic_excerpt: record.diagnostic_excerpt,
+            note: "Worker self-check only. Does NOT mark the assignment completed, does NOT write last-verify.txt, and does NOT substitute for independent verification by the assigned verifier/reviewer.",
+          }, 8_000)
         },
       }),
 

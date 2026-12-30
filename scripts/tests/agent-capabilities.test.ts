@@ -173,3 +173,84 @@ test("selectProfilesForCapabilities returns least-privilege matching profiles", 
   expect(selectProfilesForCapabilities(["verify_work_packages"])).toEqual(["reviewer", "verifier"])
   expect(selectProfilesForCapabilities(["delegate_work_packages"], { excludeCoordinators: true })).toEqual([])
 })
+
+test("dispatched coder receives only approved inspection tools, exact skills, and denies dangerous actions", () => {
+  const role = createRoleInstance({
+    role_instance_id: "coder-align:1",
+    assignment_id: "coder-align",
+    profile_name: "coder",
+    writable_paths: ["src/lib.rs"],
+    lease_epoch: 1,
+  })
+  const perms = compileRoleSessionPermissions(role)
+  expect(perms[0]).toEqual({ action: "*", resource: "*", effect: "deny" })
+  for (const denied of ["subagent", "execute", "session.move", "shell", "grep", "ast_grep_replace"]) {
+    expect(perms).toContainEqual({ action: denied, resource: "*", effect: "deny" })
+  }
+  for (const allowed of ["read", "lsp", "ast_grep_search", "harness_context", "harness_inspect", "harness_claim", "harness_check", "harness_submit_result"]) {
+    expect(perms).toContainEqual({ action: allowed, resource: "*", effect: "allow" })
+  }
+  expect(perms).not.toContainEqual({ action: "glob", resource: "*", effect: "allow" })
+  expect(perms).not.toContainEqual({ action: "grep", resource: "*", effect: "allow" })
+  expect(perms).toContainEqual({ action: "skill", resource: "rust-impl", effect: "allow" })
+  expect(perms).toContainEqual({ action: "skill", resource: "cross-target", effect: "allow" })
+  expect(perms).not.toContainEqual({ action: "skill", resource: "*", effect: "allow" })
+  expect(perms).not.toContainEqual({ action: "skill", resource: "rust-tdd", effect: "allow" })
+  expect(perms).toContainEqual({ action: "edit", resource: "src/lib.rs", effect: "allow" })
+  expect(perms).toContainEqual({ action: "write", resource: "src/lib.rs", effect: "allow" })
+  expect(perms).not.toContainEqual({ action: "edit", resource: "src/other.rs", effect: "allow" })
+})
+
+test("dispatched builder receives only approved inspection tools, exact skills, and denies dangerous actions", () => {
+  const role = createRoleInstance({
+    role_instance_id: "builder-align:1",
+    assignment_id: "builder-align",
+    profile_name: "builder",
+    writable_paths: ["tests/lib_tests.rs"],
+    lease_epoch: 1,
+  })
+  const perms = compileRoleSessionPermissions(role)
+  expect(perms[0]).toEqual({ action: "*", resource: "*", effect: "deny" })
+  for (const denied of ["subagent", "execute", "session.move", "shell", "grep", "ast_grep_replace"]) {
+    expect(perms).toContainEqual({ action: denied, resource: "*", effect: "deny" })
+  }
+  for (const allowed of ["read", "glob", "lsp", "ast_grep_search", "harness_context", "harness_inspect", "harness_claim", "harness_check", "harness_submit_result"]) {
+    expect(perms).toContainEqual({ action: allowed, resource: "*", effect: "allow" })
+  }
+  for (const skill of ["rust-tdd", "bevy-tdd", "dioxus-tdd"]) {
+    expect(perms).toContainEqual({ action: "skill", resource: skill, effect: "allow" })
+  }
+  expect(perms).not.toContainEqual({ action: "skill", resource: "*", effect: "allow" })
+  expect(perms).not.toContainEqual({ action: "skill", resource: "rust-impl", effect: "allow" })
+  expect(perms).toContainEqual({ action: "edit", resource: "tests/lib_tests.rs", effect: "allow" })
+  expect(perms).not.toContainEqual({ action: "edit", resource: "src/lib.rs", effect: "allow" })
+})
+
+test("compileRoleSessionPermissions rejects wildcard skill grants and grants no extras to read-only roles", () => {
+  const badRole = {
+    schema_version: 1 as const,
+    role_instance_id: "bad:1",
+    assignment_id: "bad",
+    profile_name: "coder",
+    capabilities: ["read_workspace" as const],
+    read_only_tools: [],
+    approved_skills: ["*"],
+    writable_paths: [],
+    lease_epoch: 1,
+  }
+  expect(() => compileRoleSessionPermissions(badRole)).toThrow("BLOCKED: wildcard or empty skill grant")
+
+  const reviewer = createRoleInstance({
+    role_instance_id: "rev:1",
+    assignment_id: "rev",
+    profile_name: "reviewer",
+    writable_paths: [],
+    lease_epoch: 1,
+  })
+  const revPerms = compileRoleSessionPermissions(reviewer)
+  expect(revPerms.some((r) => r.action === "skill" && r.effect === "allow")).toBe(false)
+  expect(revPerms.some((r) => r.action === "edit" && r.effect === "allow")).toBe(false)
+  expect(revPerms.some((r) => r.action === "shell" && r.effect === "allow")).toBe(false)
+  expect(revPerms.some((r) => r.action === "harness_check" && r.effect === "allow")).toBe(false)
+  expect(revPerms).toContainEqual({ action: "harness_record_verification", resource: "*", effect: "allow" })
+})

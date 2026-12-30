@@ -45,6 +45,10 @@ export interface IsolationRequest {
   timeoutMs?: number
   /** Extra read-only paths the command legitimately needs (e.g. tool caches). */
   readOnlyPaths?: string[]
+  /** Extra writable paths outside the workspace (e.g. disposable CARGO_TARGET_DIR for read-only self-checks). */
+  writablePaths?: string[]
+  /** Bind `cwd` read-only (`--ro-bind cwd cwd`) instead of writable (`--bind cwd cwd`). */
+  readOnlyWorkspace?: boolean
   /** Extra host credential/state file paths to mask with an empty read-only file. */
   extraMasks?: string[]
   /** Private per-run host directory (created by runIsolated) bound read-only
@@ -391,7 +395,7 @@ export function buildIsolationArgv(
     "--proc", "/proc",
     "--tmpfs", "/tmp",
     "--tmpfs", "/run",
-    "--bind", cwd, cwd,
+    request.readOnlyWorkspace ? "--ro-bind" : "--bind", cwd, cwd,
     "--chdir", cwd,
     "--unshare-pid",
     "--unshare-ipc",
@@ -401,6 +405,16 @@ export function buildIsolationArgv(
     "--new-session",
   ]
   if (!request.allowNetwork) argv.push("--unshare-net")
+  // Extra writable directories (e.g. disposable isolated CARGO_TARGET_DIR when
+  // the workspace source tree is bound read-only).
+  for (const path of request.writablePaths ?? []) {
+    try {
+      accessSync(path)
+      argv.push("--bind", path, path)
+    } catch {
+      /* not present on this host */
+    }
+  }
   // Read-only host mounts (toolchain, mask file) come before the masks so the
   // masks always win.
   for (const path of request.readOnlyPaths ?? []) {
